@@ -4,6 +4,6 @@
 
 [产品介绍](https://www.meidios.cc/products/?app=soundexplorer) · [最新正式版](https://github.com/Meidios/SoundExplorer/releases/latest)
 
-本仓库用于分发安装包、签名更新清单和版本说明。请从 Releases 下载 SoundExplorer 安装包，使用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对同版 `SHA256SUMS.txt`。自 3.0.0 起，Settings → Help & About 提供双源检查与签名验证。旧版用户请先备份，再覆盖安装。
+本仓库用于分发安装包、签名更新清单和版本说明。请从 Releases 下载 SoundExplorer 安装包，使用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对同版 `SHA256SUMS.txt`。3.0.1 的更新入口在 Settings → Updates，3.0.0 请在 Settings → Help & About 中检查更新。客户端会核对签名清单和安装包。旧版用户请先备份，再覆盖安装。
 
-[3.0.0 更新与升级说明](Release-Notes-3.0.0.md)
+[3.0.1 界面与交互修复](Release-Notes-3.0.1.md) · [3.0.0 更新与升级说明](Release-Notes-3.0.0.md)
