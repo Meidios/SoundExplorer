@@ -50,6 +50,14 @@ def window(app_module):
     QApplication.processEvents()
 
 
+@pytest.fixture
+def preview_output(app_module, monkeypatch):
+    monkeypatch.setattr(app_module.sd, "OutputStream", MagicMock())
+    monkeypatch.setattr(
+        app_module.sd, "query_devices", lambda *args, **kwargs: dict(max_output_channels=2, default_samplerate=48000)
+    )
+
+
 @contextmanager
 def persisted_library(window):
     from soundexplorer_core.storage import AudioDatabase
@@ -403,7 +411,7 @@ def mapped_sound(path, i):
     )
 
 
-def test_space_sweep_compare_filter_and_restore(window, tmp_path):
+def test_space_sweep_compare_filter_and_restore(window, tmp_path, preview_output):
     import numpy as np
     import soundfile as sf
     from PySide6.QtCore import QPointF
@@ -4263,7 +4271,7 @@ def test_ucs_batch_stages_fields_and_reports_partial_writes(window, app_module, 
     assert (metadata.category, metadata.sub_category, metadata.cat_id) == ("WEAPONS", "ARMOR", "WEAPArmr")
 
 
-def test_failed_preview_clears_selection_and_retry_uses_current_file(window, tmp_path, monkeypatch):
+def test_failed_preview_clears_selection_and_retry_uses_current_file(window, tmp_path, monkeypatch, preview_output):
     import numpy as np
     import soundfile as sf
 
@@ -4295,7 +4303,7 @@ def test_failed_preview_clears_selection_and_retry_uses_current_file(window, tmp
     play.assert_called_once()
 
 
-def test_selection_independent_mark_path_space_and_slider_drag(window, app_module, tmp_path, monkeypatch):
+def test_selection_independent_mark_path_space_and_slider_drag(window, app_module, tmp_path, monkeypatch, preview_output):
     import numpy as np
     import soundfile as sf
     from PySide6.QtCore import QPoint

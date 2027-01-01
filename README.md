@@ -6,7 +6,7 @@ SoundExplorer 是一款免费的 Windows x64 本地音效库管理工具。可�
 
 **安装与校验**：在 Releases 下载 `SoundExplorer-版本号-Setup.exe`，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与同版 `SHA256SUMS.txt` 核对。升级前请先备份资料库。历版说明、安装包和签名更新清单均保留在[发行记录](https://github.com/Meidios/SoundExplorer/releases)中。
 
-**获取源码**：请从 `main` 下载或克隆，按 [Development](#development) 运行。`v3.6.21` 及之前的发行标签早于源码公开，GitHub 在这些发行页自动生成的 **Source code** 压缩包不含应用源码。
+**获取源码**：请从 `main` 下载或克隆，按 [Development](#development) 运行。需要与首次公开版本对照时，可下载 [3.6.21 源码快照](https://github.com/Meidios/SoundExplorer/archive/e6704d4bf7027ddf4aea8acdddd6506f2bf8edf7.zip)。`v3.6.21` 及之前的发行标签早于源码公开，GitHub 在这些发行页自动生成的 **Source code** 压缩包不含应用源码。
 
 The [3.6.21 Windows release](docs/release-notes-3.6.21.md) adds grouped searches, drag and drop into collections, and UCS counts for the current library. Create keeps the current results until you choose Generate. Variation still updates as you edit. To upgrade from 3.6.7 or earlier, run the installer manually once.
 

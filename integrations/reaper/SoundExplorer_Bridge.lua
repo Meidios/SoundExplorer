@@ -11,7 +11,7 @@ local root = home .. "/reaper-v1"
 r.RecursiveCreateDirectory(root, 0)
 
 local function field(value)
-  return (tostring(value):gsub("([^%w_%.%-])", function(c) return string.format("%%%02X", string.byte(c)) end))
+  return (tostring(value):gsub("([^A-Za-z0-9_%.%-])", function(c) return string.format("%%%02X", string.byte(c)) end))
 end
 
 local function line(...)

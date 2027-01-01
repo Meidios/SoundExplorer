@@ -184,6 +184,18 @@ def daw(control, tmp_path, monkeypatch):
     return call, r, items
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows code page 1252")
+def test_reaper_context_preserves_utf8_tracks_in_western_locale(daw):
+    call, runtime, _ = daw
+    previous = runtime.os.setlocale(None, "ctype")
+    try:
+        assert runtime.os.setlocale("English_United States.1252", "ctype")
+        state = call("get_reaper_context")
+        assert state["tracks"][1]["name"] == "金属 1"
+    finally:
+        runtime.os.setlocale(previous, "ctype")
+
+
 def test_native_placement_reuses_verified_bridge(daw, control):
     from soundexplorer_core.studio import recording
     from soundexplorer_mcp.schema import Plan
