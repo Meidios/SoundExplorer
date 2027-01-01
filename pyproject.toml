@@ -7,6 +7,8 @@ name = "soundexplorer"
 version = "3.6.21"
 description = "Local-first sound effects library manager for Windows"
 readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
   "anyio>=4,<5",

@@ -2,11 +2,17 @@
 
 SoundExplorer 是一款免费的 Windows x64 本地音效库管理工具。可以用关键词和 UCS 分类筛选素材，在 Space 音色地图中扫听，或将选区和分层音效拖入 DAW。
 
-[下载 Windows 安装包](https://github.com/Meidios/SoundExplorer/releases/latest) · [产品介绍](https://www.meidios.cc/products/?app=soundexplorer) · [下载 main 源码](https://github.com/Meidios/SoundExplorer/archive/refs/heads/main.zip) · [提交问题或建议](https://github.com/Meidios/SoundExplorer/issues) · [贡献指南 / PRs](CONTRIBUTING.md)
+[下载 Windows 安装包](https://github.com/Meidios/SoundExplorer/releases/latest) · [下载 3.6.21 对应源码](https://github.com/Meidios/SoundExplorer/releases/download/v3.6.21/SoundExplorer-3.6.21-Source.zip) · [各版本源码](docs/source-downloads.md) · [GPL-3.0-only](LICENSE) · [产品介绍](https://www.meidios.cc/products/?app=soundexplorer) · [提交问题或建议](https://github.com/Meidios/SoundExplorer/issues) · [贡献指南 / PRs](CONTRIBUTING.md)
 
 **安装与校验**：在 Releases 下载 `SoundExplorer-版本号-Setup.exe`，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与同版 `SHA256SUMS.txt` 核对。升级前请先备份资料库。历版说明、安装包和签名更新清单均保留在[发行记录](https://github.com/Meidios/SoundExplorer/releases)中。
 
-**获取源码**：请从 `main` 下载或克隆，按 [Development](#development) 运行。需要与首次公开版本对照时，可下载 [3.6.21 源码快照](https://github.com/Meidios/SoundExplorer/archive/e6704d4bf7027ddf4aea8acdddd6506f2bf8edf7.zip)。`v3.6.21` 及之前的发行标签早于源码公开，GitHub 在这些发行页自动生成的 **Source code** 压缩包不含应用源码。
+**获取源码**：请在对应发行页选 `SoundExplorer-版本号-Source.zip`，按[版本索引](docs/source-downloads.md)核对 SHA-256。`v3.6.21` 及之前标签自动生成的 **Source code** 不含应用源码。[main 开发版](https://github.com/Meidios/SoundExplorer/archive/refs/heads/main.zip)可能包含尚未发布的修改。
+
+## License / 许可证
+
+SoundExplorer 原创代码按 [GNU GPL 第 3 版](LICENSE)（仅限该版，`GPL-3.0-only`）授权，在法律允许的范围内不提供担保。第三方组件、字体、图标和数据保留各自条款，见[第三方许可声明](THIRD_PARTY_NOTICES.md)和[离线许可文本](THIRD_PARTY_LICENSES.txt)。使用软件不会自动改变你的录音、素材库或导出音频的许可。
+
+Copyright (C) MEI (Meidios) and SoundExplorer contributors. SoundExplorer is free software: you can redistribute it and/or modify it under the GNU General Public License **version 3 only**. It comes without warranty to the extent permitted by law. For a Windows release, download the matching `-Source.zip` from [the version index](docs/source-downloads.md), not the development branch.
 
 The [3.6.21 Windows release](docs/release-notes-3.6.21.md) adds grouped searches, drag and drop into collections, and UCS counts for the current library. Create keeps the current results until you choose Generate. Variation still updates as you edit. To upgrade from 3.6.7 or earlier, run the installer manually once.
 
@@ -44,7 +50,7 @@ Runtime data is stored under `%LOCALAPPDATA%\SoundExplorer`. Exported regions de
 
 ## Release
 
-For a local check without application launch, use `./scripts/build_release.ps1 -VerifyOnly`. It runs tests, builds under a fresh temporary root and checks the frozen archive, executable, installer and versions. Add `-SkipInstaller` if Inno Setup is unavailable. A normal release build cleans the project's output directories and runs a Windows startup probe.
+For a local check without application launch, use `./scripts/build_release.ps1 -VerifyOnly`. It runs tests, builds under a fresh temporary root and checks the frozen archive, executable, installer, source ZIP, notices and versions. Add `-SkipInstaller` if Inno Setup 6 is unavailable. A normal release build cleans the project's output directories and runs a Windows startup probe. See [publishing and license checks](docs/source-downloads.md#release-checklist).
 
 Download the Windows x64 installer from the [product page](https://www.meidios.cc/products/?app=soundexplorer) or [GitHub Releases](https://github.com/Meidios/SoundExplorer/releases/latest). See the [3.6.21 notes](docs/release-notes-3.6.21.md) and the [3.0 upgrade and rollback guide](docs/upgrade-rollback-3.0.md).
 
@@ -122,4 +128,4 @@ See [docs/architecture.md](docs/architecture.md) for boundaries and invariants.
 
 ## Bundled resources
 
-The category table uses [Universal Category System 8.2.1](https://universalcategorysystem.com/). See the [Lucide notice](src/soundexplorer_ui/LICENSE-lucide.txt) and the [font notices](src/soundexplorer_ui/fonts/) for the terms of the bundled assets. These notices are not a project-wide license for SoundExplorer.
+The category table uses [Universal Category System 8.2.1](https://universalcategorysystem.com/). See the [Lucide notice](src/soundexplorer_ui/LICENSE-lucide.txt), [font notices](src/soundexplorer_ui/fonts/) and [third-party notices](THIRD_PARTY_NOTICES.md).

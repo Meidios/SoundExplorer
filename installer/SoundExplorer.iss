@@ -44,6 +44,10 @@ DisableProgramGroupPage=yes
 Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer.MCP.exe"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer_Bridge.lua"; DestDir: "{app}\integrations\reaper"; Flags: ignoreversion
+Source: "{#ExtractFileDir(SourceExe)}\licenses\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ExtractFileDir(SourceExe)}\licenses\THIRD_PARTY_NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ExtractFileDir(SourceExe)}\licenses\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#ExtractFileDir(SourceExe)}\licenses\SOURCE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\SoundExplorer"; Filename: "{app}\SoundExplorer.exe"; IconFilename: "{app}\SoundExplorer.exe"; AppUserModelID: "{#AppUserModelID}"

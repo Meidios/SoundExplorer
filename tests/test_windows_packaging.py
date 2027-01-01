@@ -133,7 +133,75 @@ def test_verification_build_skips_launch_and_preserves_install_identity():
         r'Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer.MCP.exe"; DestDir: "{app}"; Flags: onlyifdoesntexist',
         'Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion',
         r'Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer_Bridge.lua"; DestDir: "{app}\integrations\reaper"; Flags: ignoreversion',
+    ] + [
+        rf'Source: "{{#ExtractFileDir(SourceExe)}}\licenses\{name}"; DestDir: "{{app}}\licenses"; Flags: ignoreversion'
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt", "SOURCE.txt")
     ]
+    assert build.index("-m scripts.build_source") < build.index("-m PyInstaller")
+    assert build.index("$OutputRoot --verify") > build.index("& $Iscc")
+    assert '"release\\$SourceZip"' in build
+    assert "$_.Name -eq $SourceZip" in build
+
+
+def test_source_zip_matches_installer_and_rebuilds_without_git(tmp_path):
+    from zipfile import ZipFile
+
+    import pytest
+
+    from scripts.build_source import NOTICES, build, source_files
+    from soundexplorer_core import __version__
+
+    (tmp_path / "release").mkdir()
+    (tmp_path / "staging").mkdir()
+    build(ROOT, tmp_path, __version__)
+    build(ROOT, tmp_path, __version__, verify=True)
+    prefix = f"SoundExplorer-{__version__}-Source"
+    staged = tmp_path / "staging/licenses"
+    with ZipFile(tmp_path / "release" / f"{prefix}.zip") as bundle:
+        assert set(path.name for path in staged.iterdir()) == {*NOTICES, "SOURCE.txt"}
+        for path in staged.iterdir():
+            assert bundle.read(f"{prefix}/{path.name}") == path.read_bytes()
+        notice = (staged / "SOURCE.txt").read_text(encoding="utf-8")
+        assert "GPL-3.0-only" in notice
+        assert f"https://github.com/Meidios/SoundExplorer/releases/download/v{__version__}/{prefix}.zip" in notice
+        for name in ("uv.lock", "scripts/build_release.ps1", "installer/SoundExplorer.iss", "soundexplorer.py",
+                     "mcp_stdio.py", "SoundExplorer.spec", "integrations/reaper/SoundExplorer_Bridge.lua"):
+            assert bundle.read(f"{prefix}/{name}") == (ROOT / name).read_bytes()
+        bundle.extractall(tmp_path)
+
+    unpacked = tmp_path / prefix
+    for name in ("TODO.md", ".env", "private.py", "src/soundexplorer_ui/user.wav",
+                 "docs/private.md", "scripts/private.key", "tests/library.sqlite"):
+        (unpacked / name).write_text("not public", encoding="utf-8")
+    assert source_files(unpacked, __version__) == source_files(ROOT, __version__)
+    (staged / "SOURCE.txt").write_text("stale", encoding="utf-8")
+    with pytest.raises(ValueError, match="Staged license"):
+        build(unpacked, tmp_path, __version__, verify=True)
+    (unpacked / "soundexplorer.py").write_text("changed", encoding="utf-8")
+    with pytest.raises(ValueError, match="Source changed"):
+        build(unpacked, tmp_path, __version__, verify=True)
+
+
+def test_release_notices_reject_missing_files_and_dependency_drift(tmp_path):
+    import shutil
+
+    import pytest
+
+    from scripts.build_source import COLLECTION, NOTICES, release_notices
+    from soundexplorer_core import __version__
+
+    for name in (*NOTICES, "uv.lock"):
+        shutil.copyfile(ROOT / name, tmp_path / name)
+    release_notices(tmp_path, __version__)
+    with pytest.raises(ValueError, match="Missing source file"):
+        release_notices(tmp_path / "missing", __version__)
+    with (tmp_path / COLLECTION).open("a", encoding="utf-8") as stream:
+        stream.write("\nPackage: obsolete==1.0\n")
+    with pytest.raises(ValueError, match="uv.lock"):
+        release_notices(tmp_path, __version__)
+    (tmp_path / "LICENSE").write_text("GPL", encoding="utf-8")
+    with pytest.raises(ValueError, match="complete GPLv3"):
+        release_notices(tmp_path, __version__)
 
 
 def test_bootstrap_always_releases_font_timer(monkeypatch):

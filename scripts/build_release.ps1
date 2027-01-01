@@ -63,6 +63,8 @@ Write-SoundExplorerVersionFile 'SoundExplorer.MCP' $McpVersionFile
 
 Push-Location $ProjectRoot
 try {
+    & $Python -B -m scripts.build_source $Version $OutputRoot
+    if ($LASTEXITCODE -ne 0) { throw "Source and license packaging failed." }
     & $Python -B -m pytest -p no:cacheprovider
     if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
     $PreviousVersionFile = $env:SOUNDEXPLORER_VERSION_FILE
@@ -281,8 +283,15 @@ if (-not $SkipInstaller) {
     $Setup = Join-Path $ReleaseDir "SoundExplorer-$Version-Setup.exe"
     Assert-SoundExplorerVersion $Setup $Version
 }
+Push-Location $ProjectRoot
+try {
+    & $Python -B -m scripts.build_source $Version $OutputRoot --verify
+    if ($LASTEXITCODE -ne 0) { throw "Source or license verification failed." }
+} finally { Pop-Location }
+$SourceZip = "SoundExplorer-$Version-Source.zip"
 if ($VerifyOnly) {
     $Files = @("staging\SoundExplorer.exe", "staging\SoundExplorer.MCP.exe", "staging\SoundExplorer_Bridge.lua")
+    $Files += @("staging\licenses\LICENSE", "staging\licenses\THIRD_PARTY_NOTICES.md", "staging\licenses\THIRD_PARTY_LICENSES.txt", "staging\licenses\SOURCE.txt", "release\$SourceZip")
     if (-not $SkipInstaller) { $Files += "release\SoundExplorer-$Version-Setup.exe" }
     $Checksums = foreach ($Relative in $Files) {
         $Hash = Get-FileHash -LiteralPath (Join-Path $OutputRoot $Relative) -Algorithm SHA256
@@ -293,7 +302,7 @@ if ($VerifyOnly) {
     Write-Host "Local verification completed. Startup and installation have not been tested."
     return
 }
-$HashLines = foreach ($Artifact in (Get-ChildItem -LiteralPath $ReleaseDir -File -Filter '*.exe')) {
+$HashLines = foreach ($Artifact in (Get-ChildItem -LiteralPath $ReleaseDir -File | Where-Object { $_.Extension -eq '.exe' -or $_.Name -eq $SourceZip })) {
     $Hash = Get-FileHash -LiteralPath $Artifact.FullName -Algorithm SHA256
     "$($Hash.Hash.ToLowerInvariant())  $($Artifact.Name)"
 }

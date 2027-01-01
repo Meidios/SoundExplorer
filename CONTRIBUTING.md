@@ -10,6 +10,10 @@
 
 不要公开素材库、工程、日志原件、绝对路径、账户信息或未获授权的音频。尽量用合成信号复现问题。提交代码或资源前请确认有权公开，并保留第三方声明。
 
+提交原创贡献即表示你有权按项目的 [GPL-3.0-only](LICENSE)（仅限第 3 版）提供该贡献。引入或更新依赖、字体、图标或数据时，请注明来源、版本、许可与修改情况，按[发布检查](docs/source-downloads.md#release-checklist)更新第三方声明和离线许可文本。
+
+By submitting original contributions, you agree to license them under GPL-3.0-only. Identify third-party material separately and preserve its upstream terms.
+
 ## 提交代码
 
 1. 从 `main` 创建个人分支，目标分支选 `Meidios/SoundExplorer:main`。未完成的改动可以先提 Draft。
@@ -23,7 +27,7 @@ uv run --locked python -m mypy
 uv run --locked python -m pytest -ra --tb=short
 ```
 
-4. 填写 [PR 模板](.github/pull_request_template.md)。注明没跑的检查和原因。仅改文档时说明核对过的内容和链接即可。
+4. 填写 [PR 模板](https://github.com/Meidios/SoundExplorer/blob/main/.github/pull_request_template.md)。注明没跑的检查和原因。仅改文档时说明核对过的内容和链接即可。
 
 | 改动 | 请提供的证据 |
 | --- | --- |
@@ -36,4 +40,4 @@ uv run --locked python -m pytest -ra --tb=short
 
 维护者先核对改动范围、依赖和检查脚本，再决定是否批准运行外部贡献者的工作流。不要在带有签名环境或真实素材的机器上直接执行陌生 PR。
 
-AI 审查是可选的第二意见。仓库启用 Codex Code Review 后，维护者可在 PR 中评论 `@codex review`，按[审查规则](AGENTS.md)检查回归。修订后以最新提交为准。AI 不负责批准、合并或发布，是否合并由维护者决定。
+AI 审查是可选的第二意见。仓库启用 Codex Code Review 后，维护者可在 PR 中评论 `@codex review`，按[审查规则](https://github.com/Meidios/SoundExplorer/blob/main/AGENTS.md)检查回归。修订后以最新提交为准。AI 不负责批准、合并或发布，是否合并由维护者决定。

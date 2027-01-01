@@ -269,7 +269,7 @@ Run `uv run --locked python -m pytest tests/test_upgrade_recovery.py tests/test_
 
 Windows recovery keys are normalized for matching. Before scanning, resolve these keys to the original registered root spelling. Reuse the indexed file path for both unchanged and changed files. SQLite applies exact comparisons to these writes, and LIKE only folds ASCII by default. Keep the row ID and the spelling used by existing collections across a recovery or a repeated drop.
 
-Use `./scripts/build_release.ps1 -VerifyOnly` for command-line verification. It forces isolated output, checks the project, lockfile, core and installer versions, runs tests, inspects the frozen archive and checks the EXE and Setup version resources. Both hashes go in the temporary root. It skips the Windows startup probe, Beta launcher and release-note copy. It does not run the binaries.
+Use `./scripts/build_release.ps1 -VerifyOnly` for command-line verification. It forces isolated output, checks the project, lockfile, core and installer versions, runs tests, inspects the frozen archive and checks the EXE and Setup version resources. It verifies the versioned source ZIP against the build inputs and stages four files under `licenses/`. The temporary root's `SHA256SUMS.txt` covers the staged payload, source ZIP and any installer. It skips the Windows startup probe, Beta launcher and release-note copy. It does not run the binaries.
 
 The project and PE text use the same version string. Windows numeric versions use the fourth component for the RC sequence (1–65534), reserving 65535 for a final build from 3.0 onward. Earlier stable builds retain their trailing zero. The executable sets the Windows prerelease bit for RCs.
 
