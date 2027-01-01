@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+tmp_test*/
+
+# Build and release output
+build/
+dist/
+release/
+staging/
+artifacts/
+*.spec
+!SoundExplorer.spec
+
+# Runtime/user data
+Caches/
+Transfer/
+data/
+beta-runtime/
+soundexplorer_config.json
+soundexplorer_layouts.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# Local settings and signing material
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+.cloudbase-sites/
+
+# Historical snapshots and abandoned tools
+Old/
+UCS/
+
+# Editor / OS
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

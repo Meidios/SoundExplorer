@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "soundexplorer"
+version = "3.6.21"
+description = "Local-first sound effects library manager for Windows"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+  "anyio>=4,<5",
+  "cryptography>=51.0.1,<52",
+  "mcp>=1.20,<2",
+  "pydantic>=2.11,<3",
+  "mutagen==1.47.0",
+  "numpy==2.4.2",
+  "PySide6==6.10.2",
+  "ruamel-yaml>=0.18,<0.20",
+  "scipy==1.18.1",
+  "sounddevice==0.5.5",
+  "soundfile==0.13.1",
+  "soxr==1.0.0",
+  "tomlkit>=0.13,<1",
+]
+
+[dependency-groups]
+dev = [
+  "lupa==2.9",
+  "mypy>=1.18,<2",
+  "pyinstaller==6.18.0",
+  "pytest>=8.4,<9",
+  "ruff>=0.12,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/soundexplorer_core", "src/soundexplorer_services", "src/soundexplorer_ui", "src/soundexplorer_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+exclude = ["Old", "UCS", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.13"
+packages = ["soundexplorer_core"]
+mypy_path = "src"
+check_untyped_defs = true
+warn_unused_ignores = true
