@@ -286,6 +286,7 @@ class SearchSession(QObject):
             workspace=window.coldb.path,
             region_settings=RegionSettings.from_config(window._settings),
             take_cache=window._wave_store.take_cache,
+            loop_index_dir=window._settings.get("loop_index_dir"),
             segment=segment_search,
             segment_cache=window._wave_store.take_cache,
             segment_deduplicate=window._settings.get("segment_deduplicate", True) is not False,

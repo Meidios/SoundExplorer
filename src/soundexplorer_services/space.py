@@ -1,6 +1,7 @@
 """Read-only acoustic maps. Only the active library scope is retained in memory."""
 
 import sqlite3
+import time
 from collections import Counter
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import closing
@@ -23,13 +24,19 @@ LANDMARKS = 2304
 TIMBRES = ("Deep", "Dark", "Tonal", "Short", "Crisp", "Long", "Bright")
 
 
-def _landmarks(features, rng, cancel):
+def _silent(stage, current, total):
+    pass
+
+
+def _landmarks(features, rng, cancel, progress=_silent):
     from scipy.spatial import cKDTree
 
     # Initialize from weighted principal components, then optimize local neighborhoods.
     n = len(features)
     if n == 1:
         return np.full((1, 2), 0.5)
+    steps = 240
+    progress('layout', 0, steps)
     points = rng.normal(0, 0.04, size=(n, 2))
     points += features @ np.linalg.svd(features, full_matrices=False)[2][:2].T
     points = points / points.std(axis=0) * 4
@@ -39,7 +46,6 @@ def _landmarks(features, rng, cancel):
     cumulative /= cumulative[:, -1:]
     ids = np.arange(n)
     cumulative[:, -1] = 1
-    steps = 240
     for step in range(steps):
         if step % 8 == 0 and cancel.is_set():
             raise CancelledError
@@ -50,6 +56,8 @@ def _landmarks(features, rng, cancel):
         squared = (away**2).sum(axis=2, keepdims=True)
         repel = (away / ((0.06 + squared) * (1 + squared))).sum(axis=1)
         points += (1 - step / (steps + 5)) * np.clip(force * 0.92 + repel * 1.5, -1, 1)
+        if step % 4 == 3:
+            progress('layout', step + 1, steps)
     points -= points.mean(axis=0)
     points = points @ np.linalg.svd(points, full_matrices=False)[2].T
     points *= np.where(points.T @ features[:, 0] < 0, -1, 1)
@@ -67,17 +75,18 @@ def _landmarks(features, rng, cancel):
     return (points - points.min(axis=0)) / np.maximum(np.ptp(points, axis=0), 1e-8)
 
 
-def project(features, cancel):
+def project(features, cancel, progress=_silent):
     from scipy.spatial import cKDTree
 
     rng = np.random.default_rng(24)
     count = len(features)
     if count <= LANDMARKS:
-        return _landmarks(features, rng, cancel)
+        return _landmarks(features, rng, cancel, progress)
 
     anchors = rng.choice(count, LANDMARKS, replace=False)
     sample = features[anchors]
-    layout = _landmarks(sample, rng, cancel)
+    layout = _landmarks(sample, rng, cancel, progress)
+    progress('project', 0, count)
     tree = cKDTree(sample)
     coords = np.empty((count, 2))
     # Interpolate locally. Give repeated takes distinct, reproducible hit targets.
@@ -90,6 +99,7 @@ def project(features, cancel):
         weights /= weights.sum(axis=1, keepdims=True)
         xy = np.einsum("ij,ijk->ik", weights, layout[neighbors])
         coords[start : start + len(block)] = xy + rng.normal(0, [0.009, 0.018], xy.shape)
+        progress('project', start + len(block), count)
     coords[anchors] = layout
     return (coords - coords.min(axis=0)) / np.maximum(np.ptp(coords, axis=0), 1e-8)
 
@@ -129,7 +139,7 @@ def _taxonomy(categories, subcategories):
     return tuple(name.title() if name.isupper() else name for name in labels), groups
 
 
-def _records(database, cancel, paths):
+def _records(database, cancel, paths, progress):
     with closing(connect(database, cancel)) as db:
         db.row_factory = None
         if not is_network_path(database):
@@ -140,12 +150,21 @@ def _records(database, cancel, paths):
                  transient_density, harmonicity, integrated_lufs, crest_factor, log_duration
                  FROM files WHERE is_missing=0 AND analysis_state!='failed'"""
         if paths is None:
-            yield from db.execute(sql + " ORDER BY id")
+            # Count and iterate the same snapshot, even while the scanner commits new batches.
+            db.execute("BEGIN")
+            total = db.execute("SELECT COUNT(*) FROM files WHERE is_missing=0 AND analysis_state!='failed'").fetchone()[0]
+            progress("read", 0, total)
+            for n, row in enumerate(db.execute(sql + " ORDER BY id"), 1):
+                yield row
+                if n % 2048 == 0 or n == total:
+                    progress("read", n, total)
         else:
+            progress("read", 0, len(paths))
             for start in range(0, len(paths), 400):
                 batch = paths[start : start + 400]
                 marks = ",".join("?" for _ in batch)
                 yield from db.execute(sql + f" AND path IN ({marks}) ORDER BY id", batch)
+                progress("read", start + len(batch), len(paths))
 
 
 @dataclass
@@ -176,15 +195,18 @@ class SpaceIndex:
         return [source, *ordered.tolist(), *tied.tolist()]
 
 
-def build_index(databases, cancel, restricted=None):
+def build_index(databases, cancel, restricted=None, *, progress=_silent):
     keys = {}
     categories, subcategories, chunks = [], [], []
     names = {}
-    for database in databases:
+    for number, database in enumerate(databases, 1):
+        def reading(stage, n, total, i=number):
+            progress(stage if len(databases) == 1 else f"read {i}/{len(databases)}", n, total)
+
         paths = None if restricted is None else restricted.get(database, ())
         try:
             block = []
-            for path, category, sub, version, rate, *values in _records(database, cancel, paths):
+            for path, category, sub, version, rate, *values in _records(database, cancel, paths, reading):
                 if cancel.is_set():
                     raise CancelledError
                 for column in (0, 1, 6):
@@ -216,6 +238,7 @@ def build_index(databases, cancel, restricted=None):
                 raise
     if not keys:
         return None
+    progress('features', len(keys), 0)
     matrix = np.concatenate(chunks)
     chunks.clear()
     matrix[~np.isfinite(matrix)] = np.nan
@@ -233,18 +256,26 @@ def build_index(databases, cancel, restricted=None):
     values *= np.sqrt(list(FEATURE_WEIGHTS.values()))
     ucs_names, ucs = _taxonomy(categories, subcategories)
     del categories, subcategories, names
-    coords = project(values, cancel)
+    coords = project(values, cancel, progress)
     return SpaceIndex(keys, coords, matrix, stats, timbre, ucs_names, ucs)
 
 
-def build_segment_index(rows, cancel, *, cache=None, region_settings=DEFAULT_REGIONS, take_settings=TakeSettings()):
+def build_segment_index(rows, cancel, *, cache=None, region_settings=DEFAULT_REGIONS, take_settings=TakeSettings(),
+                        progress=_silent):
     """Build a Space map from detected Takes in the current file snapshot."""
 
+    def tracked():
+        progress("takes", 0, len(rows))
+        for n, row in enumerate(rows, 1):
+            yield row
+            progress("takes", n, len(rows))
+
     segments = build_segments(
-        rows, region_settings=region_settings, take_settings=take_settings, cache=cache, cancel=cancel,
+        tracked(), region_settings=region_settings, take_settings=take_settings, cache=cache, cancel=cancel,
     )
     if not segments:
         return None
+    progress("features", len(segments), 0)
     matrix = np.asarray(
         [[segment["segment_features"].get(name) for name in FEATURE_WEIGHTS] for segment in segments], dtype=float
     )
@@ -262,12 +293,13 @@ def build_segment_index(rows, cancel, *, cache=None, region_settings=DEFAULT_REG
     categories = [str(segment.get("category") or "") for segment in segments]
     subcategories = [str(segment.get("subcategory") or "") for segment in segments]
     ucs_names, ucs = _taxonomy(categories, subcategories)
-    coords = project(values, cancel)
+    coords = project(values, cancel, progress)
     keys = {segment["segment_id"]: i for i, segment in enumerate(segments)}
     return SpaceIndex(keys, coords, matrix, stats, timbre, ucs_names, ucs, tuple(segments))
 
 
 class SpaceController(QObject):
+    progress = Signal(object, str, int, int)
     ready = Signal(object, object, object)
     ranked = Signal(object, object)
     failed = Signal(object, str)
@@ -310,12 +342,24 @@ class SpaceController(QObject):
     def _prepare(self, scope, positions, restricted, build, query, segment_rows, segment_mode, segment_cache, region_settings):
         if query.is_set():
             return
+        stage, updated = "", 0.
+
+        def report(phase, n, total):
+            nonlocal stage, updated
+            if build.is_set():
+                raise CancelledError
+            now = time.monotonic()
+            if phase != stage or n == total or now - updated >= .08:
+                stage, updated = phase, now
+                self.progress.emit(build, phase, n, total)
+
         try:
             previous, index = self._cached
             if build is not previous:
                 index = (
-                    build_segment_index(segment_rows or (), build, cache=segment_cache, region_settings=region_settings)
-                    if segment_mode else build_index(scope[0], build, restricted)
+                    build_segment_index(segment_rows or (), build, cache=segment_cache, region_settings=region_settings,
+                                        progress=report)
+                    if segment_mode else build_index(scope[0], build, restricted, progress=report)
                 )
                 if build.is_set():
                     return
@@ -324,9 +368,16 @@ class SpaceController(QObject):
                 return
             matches = None
             if index is not None and not segment_mode:
-                matches = np.fromiter(
-                    (positions.get(key, -1) for key in index.keys), dtype=np.int32, count=len(index.keys)
-                )
+                def matched():
+                    for n, key in enumerate(index.keys):
+                        if n % 8192 == 0:
+                            if query.is_set():
+                                raise CancelledError
+                            report("match", n, len(index.keys))
+                        yield positions.get(key, -1)
+
+                matches = np.fromiter(matched(), dtype=np.int32, count=len(index.keys))
+                report("match", len(index.keys), len(index.keys))
             elif index is not None:
                 matches = np.arange(len(index.keys), dtype=np.int32)
             if not query.is_set():

@@ -916,6 +916,14 @@ def compute_features(
     if cancelled and cancelled():
         raise CancelledError
     mono = _mono_float64(data)
+    if data.ndim == 2 and data.shape[1] == 2 and len(mono):
+        # A nearly cancelled stereo sum has no useful spectral information.
+        # Only for severe cancellation, analyze the stronger channel instead.
+        power = np.einsum("ij,ij->j", data, data, dtype=np.float64)
+        channel = int(np.argmax(power))
+        if np.einsum("i,i->", mono, mono) < 0.01 * power[channel]:
+            mono = _mono_float64(data[:, channel])
+            transform_result = None  # GPU transforms were made for the original sum.
     if not len(mono):
         return AudioFeatureVector(-120.0, -120.0, None, None, None, None, None, None, None, None, None, None, None)
     if len(mono) > 1_048_576:
@@ -1030,6 +1038,9 @@ def compute_features(
     if true_peak is None:
         true_peak = _true_peak(data, cancelled)
     true_peak_db = 20 * np.log10(max(true_peak, 1e-12))
+    if true_peak <= 1e-12:
+        return AudioFeatureVector(float(rms_db), float(peak_db), None, None, None, loudness,
+                                  float(true_peak_db), None, None, None, None, None, float(np.log1p(duration)))
     crest = true_peak_db - rms_db
     # Canonicalize only FFT-derived scalars. Recompute values next to a
     # rounding boundary on the CPU, just as for gate and rolloff decisions.

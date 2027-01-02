@@ -54,6 +54,7 @@ def segment_id(path: str | Path, start_frame: int, end_frame: int) -> str:
 def _settings_key(region: RegionSettings, takes: TakeSettings) -> str:
     return json.dumps(
         {
+            "feature_revision": 2,
             "region": asdict(region),
             "takes": asdict(takes),
         },
@@ -106,9 +107,14 @@ def _read_vector(path: str, start: int, end: int, cancel: Callable[[], bool]) ->
             raise InterruptedError
         reader.seek(start)
         count = min(end - start, 300 * reader.samplerate)
-        audio = reader.read(count, dtype="float32", always_2d=True)
-        if len(audio) != count or not np.isfinite(audio).all():
-            raise ValueError("Invalid or truncated segment.")
+        audio = np.empty((count, reader.channels), dtype=np.float32)
+        chunk = max(1, 262144 // reader.channels)
+        for offset in range(0, count, chunk):
+            if cancel():
+                raise InterruptedError
+            block = audio[offset:offset+chunk]
+            if len(reader.read(len(block), out=block)) != len(block) or not np.isfinite(block).all():
+                raise ValueError("Invalid or truncated segment.")
         vector = compute_features(audio, reader.samplerate, cancelled=cancel)
         return reader.samplerate, reader.channels, vector
 

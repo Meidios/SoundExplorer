@@ -16,10 +16,12 @@ from soundexplorer_core.search_language import resolved_terms
 from soundexplorer_core.storage import AudioFilters
 from soundexplorer_core.studio import recording
 from soundexplorer_core.take_query import split_take_query
+from soundexplorer_core.terms import interpret
 from soundexplorer_services.search import SearchRequest, run_search, search_clips
+from soundexplorer_ui.i18n import set_language
 from soundexplorer_ui.personal import terms
 from soundexplorer_ui.search_controls import FilterDialog
-from soundexplorer_ui.search_help import EXAMPLE, SearchHelp
+from soundexplorer_ui.search_help import BILINGUAL_EXAMPLE, EXAMPLE, SearchHelp
 
 QUERY = 'ice hit, fire hit，explosion,magic impact -"dark magic"'
 
@@ -107,6 +109,45 @@ def test_suggestions_keep_previous_groups_and_minus(window, tmp_path):  # noqa: 
     assert inp.text() == 'ice，Fire -"dark magic"'
 
 
+def test_chinese_help_copy_and_layout(window):  # noqa: F811
+    w = window
+    set_language("zh_CN")
+    try:
+        w.inp.setText("雨声")
+        w.inp.findChild(QAction, "searchSyntax").trigger()
+        guide = w.findChild(SearchHelp)
+        text = " ".join(label.text() for label in guide.findChildren(QLabel))
+        for fragment in ("支持直接输入中文", BILINGUAL_EXAMPLE, "中译英", "自然语言", "中英术语", EXAMPLE):
+            assert fragment in text
+        guide.findChild(QPushButton).click()
+        assert QApplication.clipboard().text() == BILINGUAL_EXAMPLE and w.inp.text() == "雨声"
+        guide.resize(435, 450)
+        QApplication.processEvents()
+        assert not guide.findChild(QScrollArea).horizontalScrollBar().maximum()
+        guide.close()
+    finally:
+        set_language("en")
+
+
+def test_chinese_help_examples(window, tmp_path):  # noqa: F811
+    for name, duration, channels in (
+        ("木头敲击", 1, 1), ("Wood_Hit", 1, 2), ("Wood_Loop", 3, 2),
+        ("硬木头", 1, 2), ("Metal_Impact", 1, 2), ("金属撞击", 3, 1),
+    ):
+        window.db.upsert(dict(sample(tmp_path / (name + ".wav"), duration), ch=channels))
+
+    def names(text, **settings):
+        rows = window.db.iter_search(text, interactive=True, filters=AudioFilters(**settings))
+        return {Path(row["path"]).stem for row in rows}
+
+    assert names(BILINGUAL_EXAMPLE) == {"木头敲击", "Wood_Hit"}
+    assert names("name:木头") == {"木头敲击", "硬木头"}
+    assert names("金属撞击", translate=True) == {"Metal_Impact", "金属撞击"}
+    assert names("2 秒以内的立体声金属撞击", natural=True) == {"Metal_Impact"}
+    prompt = interpret("空心木块敲击")
+    assert prompt.positive == "hollow wood block knocking" and not prompt.unknown
+
+
 def test_search_help_is_shared_and_preserves_queries(window):  # noqa: F811
     w = window
     w.inp.setText("fire, ice")
@@ -132,3 +173,42 @@ def test_search_help_is_shared_and_preserves_queries(window):  # noqa: F811
     dialog.query.findChild(QAction, "searchSyntax").trigger()
     assert dialog.findChild(SearchHelp).isVisible() and dialog.query.text() == w.inp.text()
     dialog.close()
+
+
+def test_bilingual_terms_restrict_scope_and_detect_changed_sources(window, tmp_path):  # noqa: F811
+    w = window
+    wait_results(w, 0)
+    paths = [tmp_path / name for name in ("wood.wav", "木块.wav", "snare.wav")]
+    for path in paths:
+        sf.write(path, np.ones(96) * .1, 48000)
+        w.db.upsert(sample(path))
+    w._refresh()
+    wait_results(w, 3)
+    w.bLocalSearch.click()
+    dialog = w.local_search
+    dialog.query.setText("木头")
+    dialog.find.click()
+    until(lambda: not dialog.running)
+    assert {hit.asset.path for hit in dialog.hits} == set(map(str, paths[:2])), dialog.status.text()
+    dialog.table.selectRow(next(i for i, h in enumerate(dialog.hits) if h.asset.path == str(paths[0])))
+    assert dialog.hits[0].name_score
+    paths[0].write_bytes(b"changed")
+    dialog.listen.click()
+    assert not dialog.hits
+    dialog.filter.setText("name:snare")
+    dialog.query.setText("军鼓")
+    dialog.find.click()
+    until(lambda: not dialog.running)
+    assert [hit.asset.path for hit in dialog.hits] == [str(paths[2])]
+    dialog.reject()
+
+
+def test_attack_retains_multiple_senses():
+    from soundexplorer_core.terms import lexical
+
+    broad = interpret("Attack")
+    assert all(lexical(broad, s) for s in ("音头", "攻击", "启动时间", "Attack"))
+    assert interpret("压缩器 Attack").sense == "time"
+    assert interpret("军鼓 Attack").sense == "onset"
+    assert interpret("游戏 Attack").sense == "combat"
+    assert not lexical(interpret("wood"), "Inglewood.wav")
