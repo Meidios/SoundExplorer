@@ -69,6 +69,8 @@ class SpaceView(QWidget):
         self.model = window.tbl.model()
         self.controller = SpaceController(self)
         self.controller.ready.connect(self.accept_map)
+        self.controller.progress.connect(self.map_progress)
+        self.preparing = None
         self.controller.ranked.connect(self.accept_neighbors)
         self.controller.failed.connect(self.failed)
         self.controller.compare_failed.connect(self.compare_failed)
@@ -163,6 +165,8 @@ class SpaceView(QWidget):
 
     def clear(self, *, retain_map=False):
         self._cancel_transitions()
+        self.preparing = None
+        self.setToolTip("")
         self.controller.filter.set()
         self.controller.rank.set()
         self.sweep_timer.stop()
@@ -221,6 +225,7 @@ class SpaceView(QWidget):
         )
         self.clear(retain_map=same_files)
         self.message = tr("Preparing sound map…")
+        self.preparing = (self.message, 0, 0)
         self.refresh_timer.start(0)
 
     def refresh(self):
@@ -273,11 +278,30 @@ class SpaceView(QWidget):
         elif not self.w._results.awaiting_results:
             self._backdrop = None
             self.message = ""
+            self.preparing = None
             self.update()
+
+    def map_progress(self, build, stage, done, total):
+        if (self.isHidden() or build is not self.controller.build or build.is_set()
+                or self.controller.filter.is_set() or self.w._closing):
+            return
+        key, _, scope = stage.partition(" ")
+        title = {
+            "read": tr("Reading sound features"),
+            "takes": tr("Finding takes in files"),
+            "features": tr("Comparing timbres"),
+            "layout": tr("Arranging sound map"),
+            "project": tr("Placing sounds"),
+            "match": tr("Matching search results"),
+        }[key]
+        self.setToolTip("")
+        self.preparing = ((title + " " + scope).strip(), done, total)
+        self.update()
 
     def accept_map(self, token, index, positions):
         if token.is_set():
             return
+        self.preparing = None
         if self.drag is not None:
             self.deferred_map = (token, index, positions)
             return
@@ -304,6 +328,7 @@ class SpaceView(QWidget):
         if not token.is_set():
             self.controller.invalidate()
             self._backdrop = None
+            self.preparing = None
             self.message = tr("Cannot build sound map. ") + message
             if self.index is not None:
                 self.w.statusBar().showMessage(self.message, 6000)
@@ -553,6 +578,27 @@ class SpaceView(QWidget):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             self.paint(painter)
+            if self.preparing and self.w.searchNotice.isHidden():
+                self.draw_progress(painter)
+
+    def draw_progress(self, p):
+        title, done, total = self.preparing
+        width = min(374, self.width() - 24)
+        if width < 120:
+            return
+        y = 44 if self.index is not None or self._backdrop is not None else (self.height() - 82) / 2
+        rect = QRectF((self.width() - width) / 2, y, width, 82)
+        box(p, rect, theme.colors.surface if theme.signal else "#26282b", 10, theme.colors.control)
+        line = rect.adjusted(16, 10, -16, -49)
+        label(p, line, title, INK, 14, 600, Qt.AlignLeft | Qt.AlignVCenter)
+        detail = f"{done:,} / {total:,}   ·   {done * 100 // total}%" if total else (
+            tr("{0:,} sounds", done) if done else tr("Reading library…"))
+        label(p, line.translated(0, 22), detail, MUTED, 12, 500, Qt.AlignLeft | Qt.AlignVCenter)
+        track = rect.adjusted(16, 61, -16, -16)
+        box(p, track, theme.colors.field if theme.signal else "#42454a", 2)
+        if total and done:
+            track.setWidth(track.width() * min(1, done / total))
+            box(p, track, theme.highlight, 2)
 
     def _footer_height(self):
         return 62 if self.height() > 240 else 44 if self.height() >= 200 else 36
@@ -578,7 +624,8 @@ class SpaceView(QWidget):
             if self.w.searchNotice.isHidden():
                 if theme.signal:
                     signal_graphics.standby(p, self.rect())
-                label(p, QRectF(self.rect()).adjusted(10, 0, -10, 0), self.message, MUTED, 13)
+                if not self.preparing:
+                    label(p, QRectF(self.rect()).adjusted(10, 0, -10, 0), self.message, MUTED, 13)
             return
         if self.layer is None or self.layer.devicePixelRatio() != self.devicePixelRatioF():
             self.draw_map()
@@ -900,6 +947,8 @@ class SpaceView(QWidget):
             self.constrain()
             return
         action, value, tip = self.hit(e.position())
+        if self.preparing or self.index is None:
+            tip = ""
         if self.toolTip() != tip:
             self.setToolTip(tip)
         self.setCursor(

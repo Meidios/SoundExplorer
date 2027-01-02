@@ -465,6 +465,35 @@ def test_space_narrow_strip_tracks_all_neighbors_and_preserves_reference(window,
     assert [value for _, value in cards()] == neighbors
 
 
+def test_space_progress_follows_active_build(window, tmp_path, monkeypatch):
+    from threading import Event
+
+    from soundexplorer_services import space as engine
+
+    wait_results(window, 0)
+    count = 87
+    window.db.upsert_many([mapped_sound(tmp_path / f"map-{i}.wav", i) for i in range(count)])
+    window._refresh()
+    wait_results(window, count)
+    space = window.space
+    controller = space.controller
+    reports = []
+    monkeypatch.setattr(engine, "LANDMARKS", 24)
+    controller.progress.connect(lambda build, stage, done, total: reports.append((stage, done, total)))
+    window.bSpace.click()
+    until(lambda: space.layer is not None)
+    assert ("read", count, count) in reports
+    assert ("layout", 240, 240) in reports
+    assert ("project", count, count) in reports
+    assert ("match", count, count) in reports
+    assert space.preparing is None and space.count == count
+    space.map_progress(Event(), "layout", 1, 240)
+    assert space.preparing is None
+    controller.invalidate()
+    space.map_progress(controller.build, "layout", 1, 240)
+    assert space.preparing is None
+
+
 def test_space_sweep_compare_filter_and_restore(window, tmp_path, preview_output):
     import numpy as np
     import soundfile as sf

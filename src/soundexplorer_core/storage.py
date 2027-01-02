@@ -21,6 +21,7 @@ from .analysis import (
     feature_vector_from_mapping,
     robust_statistics,
 )
+from .local_ucs import scan_assignments
 from .safety import error_code
 from .schema import (
     _COMPAT_COLUMNS,
@@ -1368,7 +1369,7 @@ class AudioDatabase(LibraryQueries):
         self.upsert_many([item])
 
     def upsert_many(self, items):
-        statement = """INSERT INTO files (path,name,size,fmt,duration,rate,channels,bits,
+        statement = f"""INSERT INTO files (path,name,size,fmt,duration,rate,channels,bits,
             title,artist,descr,category,subcategory,cateid,library,artwork,
             waveform_data,loudness_rms,loudness_peak,brightness,harmonicity,noisiness,metadata_json,
             mtime_ns,source_size,analysis_version,metadata_version,last_seen_scan,is_missing,
@@ -1378,7 +1379,7 @@ class AudioDatabase(LibraryQueries):
             ON CONFLICT(path) DO UPDATE SET name=excluded.name,size=excluded.size,fmt=excluded.fmt,
             duration=excluded.duration,rate=excluded.rate,channels=excluded.channels,bits=excluded.bits,
             title=excluded.title,artist=excluded.artist,descr=excluded.descr,
-            category=excluded.category,subcategory=excluded.subcategory,cateid=excluded.cateid,
+            {scan_assignments(self.conn)},
             library=excluded.library,artwork=excluded.artwork,
             waveform_data=excluded.waveform_data,loudness_rms=excluded.loudness_rms,
             loudness_peak=excluded.loudness_peak,brightness=excluded.brightness,

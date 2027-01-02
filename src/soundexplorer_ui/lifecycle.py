@@ -234,6 +234,10 @@ class WorkspaceLifecycle(QObject):
     def _stop(self):
         window = self.parent()
         if not self.closing:
+            if getattr(window, "local_search", None):
+                window.local_search.reject()
+            if getattr(window, "ucs_review", None):
+                window.ucs_review.reject()
             self._capture_state()
             self._deadline = time.monotonic() + _CLOSE_TIMEOUT
             requests = window._work.update_scan_requests()

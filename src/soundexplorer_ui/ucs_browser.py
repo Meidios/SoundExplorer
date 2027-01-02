@@ -28,6 +28,7 @@ from .i18n import is_chinese, tr
 from .icons import icon
 from .motion import SlidingSelection, bind_menu, reveal_page
 from .ucs import UCSCatalogMenu
+from .ucs_review import show_review
 from .ucs_symbols import SYMBOLS
 
 
@@ -285,6 +286,9 @@ class UCSBrowser(UCSCatalogView):
         self.library_ucs = describe(QPushButton(tr("This library")), tr("Show UCS categories found in this library"))
         self.scope = SegmentSwitch(((self.all_ucs, "ucs_wave"), (self.library_ucs, "library")))
         self.layout().insertWidget(0, self.scope)
+        self.review = QPushButton("批量标注…" if is_chinese() else "Batch tagging…")
+        self.review.clicked.connect(lambda: show_review(window))
+        self.layout().insertWidget(1, self.review)
         self.library_ucs.toggled.connect(self._scope_changed)
         self.tree.setObjectName("ucsFiles")
         self.tree.setColumnCount(2)

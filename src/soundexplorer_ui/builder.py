@@ -43,9 +43,11 @@ from .collection_list import CollectionList
 from .discovery import search_scope_button
 from .equalizer import Equalizer
 from .folders import FolderTree
-from .i18n import tr
+from .i18n import is_chinese, tr
 from .icons import icon
 from .listening import SpeedReadout, build_audition, build_speed, random_sound, set_speed
+from .local_search import show_local
+from .loop_dialog import open_loops
 from .motion import panel_transition
 from .personal import PersonalFilters, PersonalInfo
 from .shortcuts import bind_shortcuts
@@ -161,6 +163,13 @@ def build_workspace(window):
     tabs.addWidget(window.tabBar)
     tabs.addWidget(window.bNewTab)
     tabs.addStretch()
+    window.bLoops = QPushButton("Loop 二次分析" if is_chinese() else "Analyze loops")
+    window.bLoops.clicked.connect(lambda: open_loops(window))
+    tabs.addWidget(window.bLoops)
+    window.bLocalSearch = QPushButton("中英术语" if is_chinese() else "Bilingual terms")
+    window.bLocalSearch.setToolTip("用中英文术语检索文件名、描述和标签" if is_chinese() else "Match bilingual terms in names, descriptions and tags")
+    window.bLocalSearch.clicked.connect(lambda: show_local(window))
+    tabs.addWidget(window.bLocalSearch)
     window.bClearFilters = button("clear_filters", tr("Clear filters"), 28)
     window.bClearFilters.hide()
     tabs.addWidget(window.bClearFilters)

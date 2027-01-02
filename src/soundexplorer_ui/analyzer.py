@@ -165,31 +165,35 @@ class AnalyzerDialog(QDialog):
 
     @staticmethod
     def _detect_bpm(mono, sr):
-        hop = 512
-        n_fft = 2048
+        # Keep the onset time grid comparable across project sample rates.
+        hop = max(1, round(sr * 0.005))
+        n_fft = 8 * hop
         if len(mono) < n_fft + hop:
             return None
         frames = np.lib.stride_tricks.sliding_window_view(mono, n_fft)[::hop]
         magnitude = np.abs(np.fft.rfft(frames * np.hanning(n_fft), axis=1))
         onset = np.concatenate(([0.0], np.maximum(np.diff(magnitude, axis=0), 0).sum(axis=1)))
+        # A sustained pitch can produce tiny periodic FFT leakage.
+        if np.max(onset) < max(1e-8, 0.04 * np.max(magnitude.sum(axis=1))):
+            return None
         onset = onset / (np.max(onset) + 1e-8)
         acf = np.correlate(onset, onset, mode="full")[len(onset) - 1 :]
         if not len(acf) or acf[0] <= 1e-12:
             return None
         acf = acf / acf[0]
-        min_lag = int(60 / 180 * sr / hop)
-        max_lag = int(60 / 60 * sr / hop)
-        if max_lag < len(acf):
-            # Find peaks
-            search_range = acf[min_lag:max_lag]
-            peaks = []
-            for i in range(1, len(search_range) - 1):
-                if search_range[i] > search_range[i - 1] and search_range[i] > search_range[i + 1]:
-                    peaks.append((i + min_lag, search_range[i]))
-            if peaks:
-                peak_lag = max(peaks, key=lambda x: x[1])[0]
-                return 60 * sr / (peak_lag * hop)
-        return None
+        lo, hi = round(sr / (3 * hop)), round(sr / hop)
+        peaks = [lag for lag in range(lo, min(hi + 1, len(acf) - 1))
+                 if acf[lag] >= 0.2 and acf[lag - 1] < acf[lag] >= acf[lag + 1]]
+        if not peaks:
+            return None
+        best = max(peaks, key=lambda i: acf[i])
+        # Equally accented hits can make every other beat the strongest peak.
+        lag = next((i for i in peaks if abs(2 * i - best) <= 1 and acf[i] >= 0.75 * acf[best]), best)
+        if len(acf) < 2 * lag:
+            return None
+        left, middle, right = acf[lag - 1:lag + 2]
+        shift = 0.5 * (right - left) / (2 * middle - left - right)
+        return float(np.clip(60 * sr / ((lag + shift) * hop), 60, 180))
 
     @staticmethod
     def _detect_key(mono, sr):
@@ -204,7 +208,16 @@ class AnalyzerDialog(QDialog):
         mask = (freqs >= 80) & (freqs <= 5000)
         midi = 69 + 12 * np.log2(freqs[mask] / 440.0)
         classes = np.rint(midi).astype(int) % 12
-        weights = spectra[mask] / (1 + 0.1 * np.abs(midi - 60))
+        band = spectra[mask]
+        # Silence, broadband impulses and isolated pitches do not establish
+        # a major/minor key. Count prominent *distinct* pitch classes first.
+        if len(band) < 3 or band.max() < max(1e-7, 4 * band.mean()):
+            return tr("Unavailable")
+        peaks = ((band[1:-1] > band[:-2]) & (band[1:-1] >= band[2:])
+                 & (band[1:-1] >= 0.1 * band.max()))
+        if len(np.unique(classes[1:-1][peaks])) < 3:
+            return tr("Unavailable")
+        weights = band / (1 + 0.1 * np.abs(midi - 60))
         chroma = np.bincount(classes, weights=weights, minlength=12).astype(float)
         chroma = chroma / (np.sum(chroma) + 1e-8)
         # Krumhansl-Schmuckler key profiles
@@ -213,8 +226,8 @@ class AnalyzerDialog(QDialog):
         major = major / np.sum(major)
         minor = minor / np.sum(minor)
         notes = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-        best_corr = -1
-        best_key = tr("C Major")
+        best_corr = 0.45
+        best_key = tr("Unavailable")
         for shift in range(12):
             chroma_shifted = np.roll(chroma, -shift)
             corr_maj = np.corrcoef(chroma_shifted, major)[0, 1]

@@ -39,6 +39,8 @@ class LibraryWork(QObject):
         self._analysis_queue = deque()
         self._analysis_states = {}
         self._spinner_frame = 0
+        self.loop_job = None
+        self.loop_io_pause = threading.Event()
         self.analysis_io_pause = threading.Event()
         self.waveform_io_pause = threading.Event()
         self.scan_active = False
@@ -100,7 +102,8 @@ class LibraryWork(QObject):
         return self._analysis_states.get(self._path_key(path)) if path else None
 
     def busy(self, path):
-        return (path in self._active or path in self._scan_queue
+        return ((self.loop_job is not None and self.loop_job.database == path)
+                or path in self._active or path in self._scan_queue
                 or any(request.path == path for request in self._probes))
 
     def _set_analysis_state(self, db_path, state, *, label="", done=0, total=0, current=""):
@@ -332,7 +335,7 @@ class LibraryWork(QObject):
         return path in self._scan_queue or isinstance(self._active.get(path), Scanner)
 
     def jobs(self):
-        jobs = (*self._active.values(), *self._probes.values(), self.scanner, self.analysis)
+        jobs = (*self._active.values(), *self._probes.values(), self.scanner, self.analysis, self.loop_job)
         return tuple(dict.fromkeys(job for job in jobs if job is not None))
 
     def update_scan_requests(self):
@@ -474,6 +477,8 @@ class LibraryWork(QObject):
         self._dispatch()
 
     def _queue_scan(self, request):
+        if self.loop_job and self.loop_job.database == request.path:
+            self.loop_job.cancel()
         previous = self._scan_queue.get(request.path)
         if previous:
             request = LibraryJob(request.path, tuple(dict.fromkeys(previous.roots + request.roots)),
@@ -824,6 +829,10 @@ class LibraryWork(QObject):
             self.waveform_io_pause.clear()
         foreground = any(worker.isRunning() and is_network_path(worker._fp) for worker in window._wf_workers)
         if is_playing or window._preview.pending or foreground:
+            self.loop_io_pause.set()
+        else:
+            self.loop_io_pause.clear()
+        if self.loop_io_pause.is_set() or (self.loop_job and self.loop_job.query is None):
             self.analysis_io_pause.set()
         else:
             self.analysis_io_pause.clear()

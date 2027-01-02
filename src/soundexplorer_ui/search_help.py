@@ -16,10 +16,11 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
-from .i18n import tr
+from .i18n import is_chinese, tr
 from .icons import icon
 
 EXAMPLE = 'ice hit, fire hit, explosion, magic impact -"dark magic"'
+BILINGUAL_EXAMPLE = "木头，wood dur:<2s"
 
 
 def add_search_help(field):
@@ -59,14 +60,16 @@ class SearchHelp(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(theme.INSET)
+        example_text = BILINGUAL_EXAMPLE if is_chinese() else EXAMPLE
         example = QHBoxLayout()
-        example.addWidget(_label(EXAMPLE, "supportHeading"), 1)
+        example.addWidget(_label(example_text, "supportHeading"), 1)
         copy = QPushButton(icon("copy"), tr("Copy"))
         copy.setAccessibleName(tr("Copy example"))
-        copy.clicked.connect(lambda: QApplication.clipboard().setText(EXAMPLE))
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(example_text))
         example.addWidget(copy)
         layout.addLayout(example)
-        layout.addWidget(_label(tr("Match any of the four groups. Exclusions and filters apply to every group."), "guideBody"))
+        explanation = _bilingual_hint() if is_chinese() else _group_hint()
+        layout.addWidget(_label(explanation, "guideBody"))
 
         scroll = QScrollArea()
         scroll.setFrameShape(QFrame.NoFrame)
@@ -96,17 +99,35 @@ class SearchHelp(QDialog):
         scroll.setWidget(body)
         layout.addWidget(scroll, 1)
         screen = parent.screen().availableGeometry()
-        self.resize(min(max(640, self.fontMetrics().horizontalAdvance(EXAMPLE) + 180), screen.width() - 48),
+        self.resize(min(max(640, self.fontMetrics().horizontalAdvance(example_text) + 180), screen.width() - 48),
                     min(680, screen.height() - 96))
 
 
+def _bilingual_hint():
+    return tr("You can search in Chinese or mix languages. This finds files under 2 seconds matching 木头 or wood.")
+
+
+def _group_hint():
+    return tr("Match any of the four groups. Exclusions and filters apply to every group.")
+
+
 def _sections():
-    yield tr("Keywords and phrases"), (
+    filename = ("name:木头", tr("Find 木头 anywhere in a filename. Plain Chinese keywords also search descriptions and tags."))
+    yield tr("Searching in Chinese"), (
+        filename if is_chinese() else (BILINGUAL_EXAMPLE, _bilingual_hint()),
+        ("金属撞击", tr("Enable Chinese to English in Advanced search to also match metal impact.")),
+        ("2 秒以内的立体声金属撞击", tr("Enable Natural language in Advanced search to filter by duration and channels.")),
+        ("空心木块敲击", tr("Use Bilingual terms to match Chinese descriptions against names and tags.")),
+    )
+    keywords = [
         ("ice hit", tr("Both words in any order. A space means AND by default.")),
         ('"ice hit"', tr("Adjacent words in this order. Keep commas inside quotes.")),
         ("ice hit, fire hit", tr("Either group. Also accepts a Chinese comma, | or OR.")),
         ('-far  -"dark magic"', tr("Exclude a word or phrase. NOT also works.")),
-    )
+    ]
+    if is_chinese():
+        keywords.append((EXAMPLE, _group_hint()))
+    yield tr("Keywords and phrases"), keywords
     yield tr("Personal"), (
         ('#foley  #"metal hit"  -#far', tr("Include both tags and exclude far. Also accepts personal:foley.")),
         ("@Red  @蓝色", tr("Red or blue. For red alone, use @红色 or color:Red.")),

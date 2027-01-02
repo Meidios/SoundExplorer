@@ -39,6 +39,24 @@ def test_cancelled_stereo_and_silent_features():
     assert silent.crest_factor_db is None and silent.brightness is None
 
 
+@pytest.mark.parametrize("rate", (44100, 48000, 96000))
+def test_analyzer_accepts_clicks_and_abstains_on_single_pitches(rate):
+    from soundexplorer_ui.analyzer import AnalyzerDialog as analyzer
+    from soundexplorer_ui.i18n import tr
+
+    t = np.arange(3 * rate) / rate
+    tone = np.sin(2 * np.pi * 440 * t)
+    for data in (t * 0, tone, np.sin(2 * np.pi * 55 * t), np.random.default_rng(42).normal(size=t.size)):
+        assert analyzer._detect_key(data, rate) == tr("Unavailable")
+    assert analyzer._detect_bpm(tone, rate) is None
+    chord = sum(np.sin(2 * np.pi * f * t) for f in (261.63, 329.63, 392.0))
+    assert analyzer._detect_key(chord, rate) == tr("{0} Major", "C")
+    for bpm in (60, 120, 128, 150, 180):
+        clicks = np.zeros(rate * 6)
+        clicks[np.rint(np.arange(0.1, 5.99, 60 / bpm) * rate).astype(int)] = 0.75
+        assert analyzer._detect_bpm(clicks, rate) == pytest.approx(bpm, rel=0.02)
+
+
 def test_features_cover_silence_short_audio_and_similarity() -> None:
     sample_rate = 48_000
     time = np.arange(sample_rate, dtype=np.float64) / sample_rate
