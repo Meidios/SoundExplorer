@@ -787,6 +787,9 @@ class WorkspaceWindow(QMainWindow):
         self.inp.setPlaceholderText(shortcut_hint(self, tr("Search files"), "search") if width >= 540 else tr("Search files"))
         compact = width < 800
         self.waveTools.setSpacing(1 if compact else 4)
+        self.bFullFile.setText("" if compact else tr("Full file"))
+        self.bFullFile.setFlat(compact)
+        self.bFullFile.setFixedWidth(28 if compact else self.bFullFile.sizeHint().width())
         for control, title, symbol in (
             (self.bUndoClip, tr("Undo"), "undo"),
             (self.bUpdateClip, tr("Update Clip"), "tick"),
@@ -826,6 +829,15 @@ class WorkspaceWindow(QMainWindow):
             required += loop_width
         if self.spdLabel.isHidden():
             required += self.spdLabel.width() + gap
+        # If the extra button alone would displace Loop Maker, keep the
+        # Full file command in the adjacent Take menu at this width.
+        full_width = self.bFullFile.width() + gap
+        if self.bFullFile.isHidden():
+            required += full_width
+        menu_only = width < 700 and width < required
+        self.bFullFile.setVisible(not menu_only)
+        if menu_only:
+            required -= full_width
         self.bLoopMaker.setVisible(width >= required)
         self.spdLabel.setVisible(width >= required - loop_width)
 

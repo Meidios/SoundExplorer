@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from dataclasses import replace
 from threading import Event
 from unittest.mock import MagicMock
@@ -575,6 +576,39 @@ def render_frames(player, count, *, finish=True):
     return output
 
 
+@pytest.mark.parametrize("take_mode", [True, False])
+def test_gapless_ranges_cross_callback_without_ui_or_retrigger(loaded, monkeypatch, take_mode):
+    w = loaded
+    p = w.player
+    p.vol = 1
+    source, _ = sf.read(w._loaded_fp, dtype="float32")
+    # Both non-aligned and exact 512-frame boundaries, a skip, and an overlap.
+    spans = [(0, 333), (333, 512), (512, 1024), (14405, 15063), (15000, 15710)]
+    w._settings.update(take_pre_ms=0, take_post_ms=0)
+    if take_mode:
+        w.bTake.click()
+    w.takes.install([Take(a, b, a, a, a) for a, b in spans])
+    if not take_mode:
+        w.wav._auto_regions = [(a / RATE, b / RATE) for a, b in spans]
+    starts = MagicMock(wraps=p.play)
+    monkeypatch.setattr(p, "play", starts)
+    w.regions.start()
+    expected = np.concatenate([source[a:b] for a, b in spans])
+    # No UI ticks while the device drains the bounded live EQ buffer.
+    output = np.empty((2560, 2), np.float32)
+    for at in range(0, len(output), 512):
+        deadline = time.monotonic() + 4
+        while p._ring_frames < 512 and p._eof_generation != p._generation and time.monotonic() < deadline:
+            time.sleep(.001)
+        p._callback(output[at:at + 512], 512, None, None)
+    np.testing.assert_array_equal(output[:len(expected)], expected)
+    assert not output[len(expected):].any()
+    assert not p.playing and starts.call_count == 1
+    until(lambda: not w.regions.active)
+    assert w.regions.index == len(spans) - 1
+    assert w.wav.timeline.selection == (spans[-1] if take_mode else None)
+
+
 def test_list_autoplay_continues_if_first_take_finishes_during_start(loaded, monkeypatch):
     w = loaded
     player = w.player
@@ -586,7 +620,7 @@ def test_list_autoplay_continues_if_first_take_finishes_during_start(loaded, mon
         started = play(frame)
         if len(starts) == 1:
             # A cached short hit may finish while the GUI is handling playbackStateChanged.
-            render_frames(player, player._rng_e - frame)
+            render_frames(player, player._rng_e - frame, finish=False)
         return started
 
     monkeypatch.setattr(player, "play", start)
@@ -594,7 +628,8 @@ def test_list_autoplay_continues_if_first_take_finishes_during_start(loaded, mon
     until(lambda: starts and not w._preview.pending)
     assert w.regions.active
     until(lambda: w.regions.index == 1 and player.playing)
-    assert starts == [0, 13920] and w.wav.timeline.selection == (13920, 24960)
+    assert starts == [0] and w.wav.timeline.selection == (13920, 24960)
+    assert player.current_frame == 13920
 
 
 @pytest.mark.parametrize("position, expected", [(800, 0), (8500, 1)])
@@ -619,7 +654,7 @@ def test_list_autoplay_joins_late_take_sequence(window, tmp_path, monkeypatch, p
     lo, hi, _ = w.takes.bounds[expected]
     assert w.player.current_frame == max(lo, position)
     audio, _ = sf.read(path, dtype="float32")
-    output = render_frames(w.player, hi - w.player.current_frame)
+    output = render_frames(w.player, hi - w.player.current_frame, finish=False)
     np.testing.assert_array_equal(output, audio[max(lo, position):hi])
     until(lambda: w.regions.index == expected + 1 and w.player.playing)
 
@@ -638,7 +673,7 @@ def test_default_sequence_stops_on_pause_manual_range_and_final_take(loaded):
     for index, (start, end, _) in enumerate(w.takes.bounds):
         until(lambda: w.regions.index == index and w.player.playing)
         assert w.wav.timeline.selection == (start, end)
-        output = render_frames(w.player, end - start)
+        output = render_frames(w.player, end - start, finish=index == len(w.takes.bounds) - 1)
         np.testing.assert_array_equal(output, audio[start:end])
     until(lambda: not w.regions.active)
     assert w.regions.index == 2 and not w.player.playing
@@ -663,11 +698,10 @@ def test_sequence_loop_and_random_take(loaded):
     assert not w.player.loop
     w.regions.start()
     assert w.regions.active
-    for expected in (1, 2, 2):
-        w.player.pause()
+    for i, (start, end, _) in enumerate(w.takes.bounds):
+        render_frames(w.player, end - start, finish=i == 2)
         w.regions._check_region_advance()
-        w.regions._advance_region_after_gap()
-        assert w.regions.index == expected
+        assert w.regions.index == min(i + 1, 2)
     assert not w.regions.active and w.wav.timeline.selection == (37920, RATE)
     w.takes.playback("once")
     w._settings["random_shuffle"] = True
@@ -724,6 +758,59 @@ def test_take_search_cold_preview_and_disabled_detection(window, tmp_path, monke
     until(lambda: not w.takes.enabled)
     assert not w.wav.auto_regions and not w.wav.timeline.selection
     assert not w._settings["enable_region_detection"]
+
+
+def test_whole_file_restores_original_gaps_and_prior_take(loaded):
+    w = loaded
+    w.player.vol = 1.
+    w.bTake.click()
+    w.takes.select(1)
+    bounds = list(w.takes.bounds)
+    w.wav.fit_selection()
+    assert w.takes.automatic and w.player.playing
+    w.bFullFile.click()
+    assert w.bFullFile.isChecked() and not w.takes.enabled and w.player.playing
+    assert not w.regions.active and not w.wav.timeline.selection and not w.wav.auto_regions
+    assert w.wav.timeline.span == RATE and w.player.current_frame == 0
+    assert w.player.sequence_index is None
+    assert w.wav._drag_target(QPoint(w.wav.width() // 2, w.wav.height() - 2)) == (0, RATE)
+    take = w._audition.current_take()
+    assert (take["start"], take["end"], take["anchor"]) == (0, RATE, 0)
+    original, _ = sf.read(w._loaded_fp, dtype="float32")
+    np.testing.assert_array_equal(render_frames(w.player, RATE), original)
+    w._space_toggle()
+    assert not w.regions.active and w.player.playing
+    np.testing.assert_array_equal(render_frames(w.player, 6400, finish=False), original[:6400])
+    w._toggle_play()
+    assert not w.player.playing
+    w._toggle_play()
+    assert w.player.current_frame == 6400
+    w._stop()
+    w.bTake.click()
+    assert not w.bFullFile.isChecked() and w.takes.automatic
+    assert w.takes.bounds == bounds and w.wav.timeline.selection == bounds[1][:2]
+
+
+def test_whole_file_keeps_loop_and_survives_late_detection_and_manual_edits(loaded):
+    w = loaded
+    w.player.vol = 1.
+    w.takes.playback("loop")
+    w.takes.edit_take("split", 1, 18000)
+    w.takes.select(2, play=False)
+    bounds = list(w.takes.bounds)
+    w.bClearRange.click()
+    assert not w.player.playing and w.player.loop and w.bFullFile.isChecked()
+    assert w.player.current_frame == 0
+    w.takes.install(w.takes.original)
+    assert not w.wav.auto_regions and not w.wav.timeline.selection
+    w._toggle_play()
+    original, _ = sf.read(w._loaded_fp, dtype="float32")
+    repeated = render_frames(w.player, RATE + 1024, finish=False)
+    np.testing.assert_array_equal(repeated, np.concatenate((original, original[:1024])))
+    w._stop()
+    w.bTake.click()
+    assert w.takes.bounds == bounds and w.wav.timeline.selection == bounds[2][:2]
+    assert len(w.takes.edits) == 1
 
 
 def test_take_menu_and_dice_actions(loaded, monkeypatch):
@@ -1047,7 +1134,7 @@ def test_take_ui_layout(loaded, mode):
         w.resize(width, 740)
         QApplication.processEvents()
         QApplication.processEvents()
-        controls = [w.spdSld, w.spdLabel, w.pitchLabel, w.bSteps, w.bResetTransport, w.bTake, w.bTakeMenu, w.bLoopMaker,
+        controls = [w.spdSld, w.spdLabel, w.pitchLabel, w.bSteps, w.bResetTransport, w.bFullFile, w.bTake, w.bTakeMenu, w.bLoopMaker,
                     w.bUndoClip, w.bUpdateClip, w.bZoomRange, w.bFitAll, w.bClearRange]
         visible = [c for c in controls if c.isVisible()]
         if width == 1440:

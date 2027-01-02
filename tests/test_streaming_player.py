@@ -74,3 +74,57 @@ def test_player_reuses_output_stream_and_does_not_decode_during_load(tmp_path: P
         application.processEvents()
     finally:
         player.close()
+
+
+def test_sequence_keeps_cached_short_take_and_resampler_history(tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from soundexplorer_core.monitor import Monitor
+    from soundexplorer_services.player import Player
+
+    app = QApplication.instance() or QApplication([])
+    source = tmp_path / "regions.wav"
+    original = np.random.default_rng(230).uniform(-.4, .4, (8192, 2)).astype("float32")
+    sf.write(source, original, 44100, subtype="FLOAT")
+    ranges = ((0, 115), (115, 256), (256, 384), (384, 2048), (2048, 8192))
+
+    def render(spans, *, rate=44100, block=512, speed=1., reverse=False, cache=False, length=0.):
+        player = Player()
+        monkeypatch.setattr(player, "_ensure_stream", lambda: True)
+        player._output_sr, player._output_ch = rate, 2
+        player.set_blocksize(block)
+        player.speed = speed
+        player.configure_monitor(Monitor(reverse=reverse, length=length))
+        try:
+            assert player.load(str(source), (original[:2048], 44100) if cache else None)
+            player.set_range(*spans[0])
+            player.set_sequence(spans)
+            assert player.play(spans[0][0])
+            deadline = time.monotonic() + 4
+            while player._eof_generation != player._generation and time.monotonic() < deadline:
+                time.sleep(.001)
+            assert player._eof_generation == player._generation
+            assert player.sequence_index == 0
+            rendered = []
+            while player.playing:
+                assert time.monotonic() < deadline
+                buf = np.empty((block, 2), np.float32)
+                valid = min(player._ring_frames, block)
+                player._callback(buf, block, None, None)
+                assert not buf[valid:].any()
+                rendered.append(buf[:valid])
+            assert player.sequence_index == len(spans) - 1
+            return np.concatenate(rendered)
+        finally:
+            player.close()
+            app.processEvents()
+
+    for block in (128, 256, 512, 1024):
+        np.testing.assert_array_equal(render(ranges, block=block, cache=True), original)
+    for rate, speed in ((48000, 1.), (96000, 1.25), (44100, .75)):
+        continuous = render(((0, len(original)),), rate=rate, speed=speed)
+        np.testing.assert_array_equal(render(ranges, rate=rate, speed=speed), continuous)
+    reversed_takes = np.concatenate([original[a:b][::-1] for a, b in ranges])
+    np.testing.assert_array_equal(render(ranges, reverse=True), reversed_takes)
+    shortened = np.concatenate([original[a:min(b, a + 441)] for a, b in ranges])
+    np.testing.assert_array_equal(render(ranges, length=.01), shortened)
