@@ -3141,8 +3141,9 @@ def test_folder_branch_is_neutral_when_selected_or_hovered(window, tmp_path):
     wait_results(window, 0)
     window._settings.update(theme="graphite", reduce_motion=True)
     window._apply_theme()
-    window._folders_ready(window._folder_token, {str(tmp_path / "Close"): 3}, [str(tmp_path)])
     tree = window.folderTree
+    until(lambda: tree.topLevelItemCount() == 1)
+    window._folders_ready(window._folder_token, {str(tmp_path / "Close"): 3}, [str(tmp_path)])
     parent = tree.topLevelItem(1)
     child = parent.child(0)
     tree.setCurrentItem(parent)
