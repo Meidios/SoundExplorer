@@ -31,6 +31,7 @@ class LibraryWork(QObject):
         self._analysis_changed_paths = set()
         self._active = {}  # Database path -> Scanner or AnalysisCoordinator, until finished.
         self._scan_queue = {}
+        self._folder_adds = {}  # Folder picks and verified scan directories by library.
         self._probes = {}
         self._disks = {}
         self._paused_libraries = set()
@@ -153,6 +154,7 @@ class LibraryWork(QObject):
         """Drop queued UI state after a catalogued Library is removed."""
         self._remove_queued_path(db_path)
         self._scan_queue.pop(db_path, None)
+        self._folder_adds.pop(db_path, None)
         self._paused_libraries.discard(db_path)
         self._disk_order.pop(db_path, None)
         self._clear_analysis_state(db_path)
@@ -460,6 +462,47 @@ class LibraryWork(QObject):
             if selected in analyses:
                 selected.prioritize(self.priority_paths())
 
+    def _scan_keys(self, path):
+        active = self._active.get(path)
+        running = active.requested_roots if isinstance(active, Scanner) and not active._stop else ()
+        request = self._scan_queue.get(path)
+        waiting = request.roots if request else ()
+        return {self._path_key(p) for p in running}, {self._path_key(p) for p in waiting}
+
+    def add_folder(self, directory):
+        """Handle the folder picker without interrupting a scan or silently scheduling it twice."""
+        window = self.parent()
+        window._finish_library_selection()
+        if window._closing:
+            return
+        path = window.db.path
+        directory = os.path.normpath(directory)
+        key = self._path_key(directory)
+        running, waiting = self._scan_keys(path)
+        self._folder_adds.setdefault(path, {}).setdefault(key, directory)
+        if key not in running and key not in waiting:
+            self.start_scan([directory])
+        self.sync_folder_status(reveal=directory)
+        running, waiting = self._scan_keys(path)
+        if key in waiting:
+            window.statusBar().showMessage(tr("Queued for scanning: {0}", directory), 8000)
+        elif key in running:
+            window.statusBar().showMessage(tr("Scanning folder: {0}", directory), 8000)
+
+    def sync_folder_status(self, *, reveal=None):
+        window = self.parent()
+        path = window.db.path
+        folders = self._folder_adds.get(path, {})
+        states = []
+        if folders:
+            running, waiting = self._scan_keys(path)
+            for key, directory in folders.items():
+                if key in waiting:
+                    states.append((directory, tr("Queued")))
+                elif key in running:
+                    states.append((directory, tr("Scanning")))
+        window.folderTree.set_scan_status(states, reveal=reveal)
+
     def start_scan(self, roots, *, recovery=False):
         window = self.parent()
         window._search.cancel_watch()
@@ -596,6 +639,7 @@ class LibraryWork(QObject):
         scanner.filename = ""
         scanner.indexed = 0
         scanner.discoveryProgress.connect(self._on_discovery_progress)
+        scanner.foldersReady.connect(self._scan_folders_ready)
         scanner.found.connect(self._scan_found)
         scanner.progress.connect(self._on_scan_progress)
         scanner.ucsProgress.connect(self._on_ucs_progress)
@@ -607,10 +651,25 @@ class LibraryWork(QObject):
         scanner.done.connect(self._scan_done)
         label = tr("Discovering files…") if request.roots else tr("Reading UCS metadata…")
         self._activate(scanner, request, "scanning", label)
+        if request.path == window.db.path:
+            self.sync_folder_status()
 
     def _live(self, job):
         return (not self.parent()._closing and job is not None and not job._stop
                 and self._active.get(job.request.path) is job)
+
+    def _scan_folders_ready(self, folders):
+        # Recovery requests can contain both directories and individual files.
+        # The worker has already checked them, including drives that may be offline.
+        scanner = self.sender()
+        if not self._live(scanner):
+            return
+        path = scanner.request.path
+        known = self._folder_adds.setdefault(path, {})
+        for directory in folders:
+            known[self._path_key(directory)] = directory
+        if path == self.parent().db.path:
+            self.sync_folder_status()
 
     def _invalidate_sources(self, paths):
         window = self.parent()
@@ -781,7 +840,15 @@ class LibraryWork(QObject):
             window.statusBar().showMessage(tr("Background analysis stopped — {0}", error), 15000)
 
     def _release(self, job):
-        self._active.pop(job.request.path)
+        path = job.request.path
+        self._active.pop(path)
+        if isinstance(job, Scanner) and path in self._folder_adds:
+            _, waiting = self._scan_keys(path)
+            self._folder_adds[path] = {k: p for k, p in self._folder_adds[path].items() if k in waiting}
+            if not self._folder_adds[path]:
+                self._folder_adds.pop(path)
+            if path == self.parent().db.path:
+                self.sync_folder_status()
         self._disks.pop(job.request, None)
         if job is not self.scanner:
             job.deleteLater()

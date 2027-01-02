@@ -165,6 +165,7 @@ class Scanner(QThread):
     found = Signal(str, int)
     progress = Signal(int, int)
     discoveryProgress = Signal(int, int)
+    foldersReady = Signal(list)
     ucsProgress = Signal(int)
     batchReady = Signal(list)
     sourcesChanged = Signal(list)
@@ -365,15 +366,15 @@ class Scanner(QThread):
                 continue
             available.append(root)
         self.roots = available
+        if len(available) > len(self._files):
+            self.foldersReady.emit([root for root in available if root not in self._files])
         worker_db.begin_scan_sessions(self.roots, scan_id)
         roots_done = time.perf_counter()
         self._stage = "snapshot"
         if self._files and len(self._files) == len(self.roots):
             states = worker_db.scan_states(self.roots, cancelled=lambda: self._stop, files_only=True)
-        elif self._recovery:
-            states = worker_db.scan_states(self.roots, cancelled=lambda: self._stop)
         else:
-            states = worker_db.scan_states(self.roots)
+            states = worker_db.scan_states(self.roots, cancelled=lambda: self._stop)
         snapshot_done = time.perf_counter()
         self._stage = "index"
         has_network_root = any(is_network_path(root) for root in self.roots)
@@ -449,7 +450,7 @@ class Scanner(QThread):
             summary["completed"] = not self._stop
             summary["elapsed_seconds"] = time.perf_counter() - started
         if not self._stop:
-            summary["library_count"] = worker_db.total_count()
+            summary["library_count"] = worker_db.live_count()
         summary["elapsed_seconds"] = round(time.perf_counter() - started, 3)
         self._log_scan(summary, failures)
         return summary

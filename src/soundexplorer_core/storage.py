@@ -88,7 +88,10 @@ class ScanSummary:
 
 
 def _folder_pattern(root: str | Path) -> str:
-    prefix = os.path.normpath(root).rstrip(os.sep) + os.sep
+    return _literal_prefix(os.path.normpath(root).rstrip(os.sep) + os.sep)
+
+
+def _literal_prefix(prefix: str) -> str:
     return prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
 
 
@@ -667,7 +670,7 @@ class DBManager:
             uri = Path(path).absolute().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as connection:
                 if connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
-                    count = connection.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+                    count = LibraryQueries(connection).live_count()
                     if prepare and count >= self.PREFLIGHT_MIN_ROWS:
                         self._prepare_paths(path)
                     return count
@@ -677,7 +680,7 @@ class DBManager:
         if not db:
             return 0
         with closing(db.conn):
-            return db.total_count()
+            return db.live_count()
 
     def open(self, name, *, startup=False):
         path = self._library_path(name)
@@ -830,9 +833,27 @@ class LibraryQueries:
         fields = ("name", "path", "title", "artist", "descr", "category", "subcategory", "cateid", "library", "metadata_json")
         return "||' '||".join(f"COALESCE({alias}.{field},'')" for field in fields)
 
-    def get_dir_counts(self):
+    def _folder_clause(self, folder, column, params):
+        # The Windows lookup key can fold É to é. SQLite LIKE only folds ASCII.
+        # Keep an indexable prefix, then compare the remaining path with the
+        # same normalization as the scanner. No schema changes on read-only DBs.
+        key = normalize_path(folder)
+        if os.name == "nt" and not key.isascii():
+            for i, ch in enumerate(key):
+                if not ch.isascii() and ch.lower() != ch.upper():
+                    if not self.conn.execute("SELECT 1 FROM pragma_function_list WHERE name='se_path_key'").fetchone():
+                        self.conn.create_function("se_path_key", 1, normalize_path, deterministic=True)
+                    params.extend((_literal_prefix(key[:i]), _folder_pattern(key)))
+                    return f"({column} LIKE ? ESCAPE '!' AND se_path_key({column}) LIKE ? ESCAPE '!')"
+        params.append(_folder_pattern(folder))
+        return f"{column} LIKE ? ESCAPE '!'"
+
+    def live_count(self):
+        return self.conn.execute("SELECT COUNT(*) FROM files WHERE is_missing=0").fetchone()[0]
+
+    def get_dir_counts(self, *, include_missing=False):
         counts: dict[str, int] = {}
-        cursor = self.conn.execute("SELECT path FROM files")
+        cursor = self.conn.execute("SELECT path FROM files" if include_missing else "SELECT path FROM files WHERE is_missing=0")
         cursor.row_factory = None
         windows = os.name == "nt"
         for (path,) in cursor:
@@ -887,14 +908,13 @@ class LibraryQueries:
             root = normalize_path(row[0])
             if root in roots:
                 continue
-            # Session keys are case-folded on Windows. SQLite LIKE only
-            # folds ASCII, so match the actual spelling used for file rows.
-            prefix = _folder_pattern(row[0])
+            params: list[str] = []
+            scope = self._folder_clause(row[0], "path", params)
             incomplete = self.conn.execute(
-                """SELECT 1 FROM files WHERE path LIKE ? ESCAPE '!' AND is_missing=0
+                f"""SELECT 1 FROM files WHERE {scope} AND is_missing=0
                    AND (preview_version<>? OR metadata_version<?)
                    AND analysis_state NOT IN ('deferred','unreadable') LIMIT 1""",
-                (prefix, PREVIEW_VERSION, MIN_FULL_SCAN_VERSION),
+                (*params, PREVIEW_VERSION, MIN_FULL_SCAN_VERSION),
             ).fetchone()
             if incomplete:
                 roots.add(root)
@@ -1045,8 +1065,7 @@ class LibraryQueries:
                 where.append("files_fts MATCH ?")
             parameters.append(query.fts_expression)
         if query.folder:
-            where.append("f.path LIKE ? ESCAPE '!'")
-            parameters.append(_folder_pattern(query.folder))
+            where.append(self._folder_clause(query.folder, "f.path", parameters))
             if filters.folder_only:
                 prefix = os.path.normpath(query.folder).rstrip(os.sep) + os.sep
                 where.append("instr(substr(f.path, ?), ?) = 0")
@@ -1484,19 +1503,28 @@ class AudioDatabase(LibraryQueries):
         if roots is not None:
             if not roots:
                 return {}
-            # Bound SQL complexity for large drag/drop batches. Reuse the full snapshot there.
+            # Bound SQL complexity without loading unrelated folders into memory.
             if files_only:
                 keys = [normalize_path(root) for root in roots]
                 sql += " WHERE id IN (" + self._matching_ids(keys) + ")"
                 params.append(json.dumps(keys))
-            elif len(roots) <= 16:
+            elif len(roots) > 16:
+                result = {}
+                for start in range(0, len(roots), 16):
+                    if cancelled and cancelled():
+                        break
+                    result.update(self.scan_states(roots[start:start + 16], cancelled=cancelled))
+                return result
+            else:
                 clauses = []
                 for root in roots:
-                    clauses.append("(path = ? COLLATE NOCASE OR path LIKE ? ESCAPE '!')")
-                    params.extend((os.path.normpath(root), _folder_pattern(root)))
+                    params.append(os.path.normpath(root))
+                    scope = self._folder_clause(root, "path", params)
+                    clauses.append("SELECT rowid FROM files WHERE path = ? COLLATE NOCASE")
+                    clauses.append(f"SELECT rowid FROM files WHERE {scope}")
                 # Match against the covering path index first. NOCASE and LIKE
                 # would otherwise scan every wide row, including its waveform.
-                sql += " WHERE rowid IN (SELECT rowid FROM files WHERE " + " OR ".join(clauses) + ")"
+                sql += " WHERE rowid IN (" + " UNION ALL ".join(clauses) + ")"
         result = {}
         for row in self.conn.execute(sql, params):
             if cancelled and cancelled():
@@ -1675,10 +1703,12 @@ class AudioDatabase(LibraryQueries):
         missing = 0
         for root in roots:
             if os.path.isdir(root):
+                params: list[str] = []
+                scope = self._folder_clause(root, "path", params)
                 cursor = self.conn.execute(
                     "UPDATE files SET is_missing=1 WHERE rowid IN "
-                    "(SELECT rowid FROM files WHERE path LIKE ? ESCAPE '!') AND last_seen_scan<>? AND is_missing=0",
-                    (_folder_pattern(root), scan_id),
+                    f"(SELECT rowid FROM files WHERE {scope}) AND last_seen_scan<>? AND is_missing=0",
+                    (*params, scan_id),
                 )
                 missing += max(cursor.rowcount, 0)
         self.conn.commit()
@@ -1692,20 +1722,25 @@ class AudioDatabase(LibraryQueries):
         self.conn.commit()
 
     def folder_file_count(self, path: str) -> int:
-        return self.conn.execute(
-            "SELECT COUNT(*) FROM files WHERE path LIKE ? ESCAPE '!'", (_folder_pattern(path),)
-        ).fetchone()[0]
+        # The removal prompt counts all index rows it will remove, including missing files.
+        params: list[str] = []
+        scope = self._folder_clause(path, "path", params)
+        return self.conn.execute(f"SELECT COUNT(*) FROM files WHERE {scope}", params).fetchone()[0]
 
     def remove_scan_root(self, path):
         normalized = os.path.normpath(path)
-        pattern = _folder_pattern(normalized)
+        params: list[str] = []
+        scope = self._folder_clause(normalized, "path", params)
         with self.conn:
-            self.conn.execute("DELETE FROM scan_roots WHERE path=? OR path LIKE ? ESCAPE '!'", (normalized, pattern))
+            roots = [row[0] for row in self.conn.execute("SELECT path FROM scan_roots")
+                     if normalize_path(row[0]) == normalize_path(normalized)]
+            self.conn.executemany("DELETE FROM scan_roots WHERE path=?", [(root,) for root in roots])
+            self.conn.execute(f"DELETE FROM scan_roots WHERE {scope}", params)
             self.conn.execute(
                 "DELETE FROM scan_sessions WHERE root=? OR root LIKE ? ESCAPE '!'",
                 (normalize_path(normalized), _folder_pattern(normalize_path(normalized))),
             )
-            self.conn.execute("DELETE FROM files WHERE path LIKE ? ESCAPE '!'", (pattern,))
+            self.conn.execute(f"DELETE FROM files WHERE {scope}", params)
 
     def clear(self):
         self.conn.execute("DELETE FROM files")

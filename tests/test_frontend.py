@@ -3155,6 +3155,183 @@ def test_indexed_collection_cancellation_rolls_back_new_collection(window, tmp_p
     assert not window.coldb.conn.execute("SELECT 1 FROM collection_items").fetchone()
 
 
+def test_add_folder_while_scanning_shows_queue_and_runs_once(window, tmp_path, monkeypatch):
+    from threading import Event
+
+    import numpy as np
+    import soundfile as sf
+    from PySide6.QtWidgets import QFileDialog
+
+    from soundexplorer_services.workers import Scanner
+
+    library = window.db.path
+    first = tmp_path / "Samples"
+    second = tmp_path / "NI Library"
+    first.mkdir()
+    nested = second / "Library" / "Samples" / "One Shots"
+    nested.mkdir(parents=True)
+    sf.write(nested / "Snare.wav", np.zeros(1200), 48000)
+    sf.write(first / "Kick.wav", np.zeros(1200), 48000)
+    started, gates = [], [Event(), Event()]
+    run = Scanner.run
+
+    def controlled(scanner):
+        n = len(started)
+        started.append(scanner.requested_roots)
+        if n < len(gates):
+            gates[n].wait(12)
+        run(scanner)
+
+    monkeypatch.setattr(Scanner, "run", controlled)
+    repeated = str(second).swapcase() if sys.platform == "win32" else str(second)
+    picked = iter([str(first), str(first), str(second), repeated, ""])
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: next(picked))
+    tree = window.folderTree
+
+    def labels():
+        return [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())]
+
+    until(lambda: "All Files (0)" in labels())
+    try:
+        window.bAddFld.click()
+        until(lambda: len(started) == 1)
+        window.bAddFld.click()
+        assert library not in window._work._scan_queue
+        window.bAddFld.click()
+        assert window._work._scan_queue[library].roots == (str(second),)
+        assert any("NI Library" in s and "Queued" in s for s in labels()), labels()
+        row = next(tree.topLevelItem(i) for i, s in enumerate(labels()) if "NI Library" in s)
+        assert row.toolTip(0) == str(second)
+        assert not row.flags() & Qt.ItemIsSelectable
+        assert row.data(0, Qt.UserRole) is None
+        assert any("Samples" in s and "Scanning" in s for s in labels())
+        window.bAddFld.click()
+        window.bAddFld.click()
+        assert window._work._scan_queue[library].roots == (str(second),)
+        assert sum("NI Library" in s for s in labels()) == 1
+        assert window.db.live_count() == 0
+        assert window._work.update_scan_requests()[library].count(str(second)) == 1
+        window._update_folder_tree()
+        until(lambda: "All Files (0)" in labels())
+        assert any("NI Library" in s and "Queued" in s for s in labels())
+        gates[0].set()
+        until(lambda: len(started) == 2)
+        until(lambda: any("NI Library" in s and "Scanning" in s for s in labels()))
+        assert not any("Queued" in s for s in labels())
+    finally:
+        for gate in gates:
+            gate.set()
+        until(lambda: not window._work.scanning(library))
+    until(lambda: "NI Library (1)" in labels())
+    assert started == [(str(first),), (str(second),)]
+    assert sorted(labels()) == ["All Files (2)", "NI Library (1)", "Samples (1)"]
+    assert len(window.db.search("", str(second))) == 1
+
+
+def test_folder_picker_preserves_library_scope_and_handles_cancel(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    original = window._lib_name
+    selected = tmp_path / "NI Library"
+    selected.mkdir()
+    window.dbmgr.create("Other").conn.close()
+    window._populate_lib_list()
+    monkeypatch.setattr(window._work, "_dispatch", lambda: None)
+    picker = MagicMock(side_effect=["", str(selected)])
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", picker)
+
+    def names():
+        tree = window.folderTree
+        return [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())]
+
+    window.bAddFld.click()
+    assert not window._work._scan_queue
+    window.bAddFld.click()
+    until(lambda: any("NI Library" in s for s in names()))
+    window._switch_lib("Other")
+    until(lambda: "All Files (0)" in names())
+    assert not any("NI Library" in s for s in names())
+    window._switch_lib(original)
+    until(lambda: "All Files (0)" in names())
+    assert sum("NI Library" in s for s in names()) == 1
+
+
+def test_folder_picker_survives_normal_close_and_recovers_directories_only(window, tmp_path, app_module, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+    from PySide6.QtWidgets import QFileDialog
+
+    selected = tmp_path / "NI Library"
+    nested = selected / "Kit"
+    nested.mkdir(parents=True)
+    single = tmp_path / "Standalone.wav"
+    for file in (nested / "Drum.wav", single):
+        sf.write(file, np.zeros(1200), 48000)
+    monkeypatch.setattr(window._work, "_dispatch", lambda: None)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(selected))
+    window.bAddFld.click()
+    window._work.start_scan([str(single)])
+    window.close()
+    until(lambda: window._closed)
+    reopened = app_module.MainWindow()
+    reopened._work._cancel_first_paint()
+    work = reopened._work
+    seen = []
+    sync = work.sync_folder_status
+
+    def capture(**kwargs):
+        sync(**kwargs)
+        tree = reopened.folderTree
+        seen.extend(tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount()))
+
+    monkeypatch.setattr(work, "sync_folder_status", capture)
+    try:
+        roots = reopened.db.incomplete_scan_candidates()
+        assert set(roots) == {app_module.normalize_path(p) for p in (selected, single)}
+        work.start_scan(roots, recovery=True)
+        until(lambda: not work.scanning(reopened.db.path))
+        assert any("Scanning" in label and "NI Library" in label for label in seen), seen
+        assert not any("Standalone.wav" in label for label in seen)
+        assert reopened.db.get_scan_roots() == [str(selected)]
+        assert reopened.db.live_count() == 2
+        assert not work._folder_adds
+    finally:
+        reopened.close()
+        until(lambda: reopened._closed)
+
+
+def test_folder_removal_preserves_other_roots_while_loading(window, tmp_path):
+    tree = window.folderTree
+    first, other = str(tmp_path / "One"), str(tmp_path / "Two")
+    tree.populate({first: 5, other: 7}, [first, other], other)
+    tree.discard_folder(first, other)
+    tree.begin_refresh(window.db.path)
+    assert tree.topLevelItemCount() == 2
+    assert tree.topLevelItem(0).text(0) == "All Files (7)"
+    assert tree.topLevelItem(1).data(0, Qt.UserRole) == other
+    assert tree.currentItem() == tree.topLevelItem(1)
+
+
+def test_folder_picker_empty_result_retains_registered_root(window, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    selected = tmp_path / "Empty Kit"
+    selected.mkdir()
+    (selected / "list.txt").write_text("No audio")
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(selected))
+    window.bAddFld.click()
+    tree = window.folderTree
+    until(lambda: not window._work.scanning(window.db.path))
+    until(lambda: tree.topLevelItemCount() == 2 and tree.topLevelItem(1).text(0) == "Empty Kit (0)")
+    assert tree.topLevelItem(1).data(0, Qt.UserRole) == str(selected)
+    assert tree.topLevelItem(0).text(0) == "All Files (0)"
+    monkeypatch.setattr(window._work, "_dispatch", lambda: None)
+    window.bAddFld.click()
+    assert tree.topLevelItemCount() == 2
+    assert tree.topLevelItem(1).text(0) == "Queued · Empty Kit (0)"
+    assert tree.topLevelItem(1).flags() & Qt.ItemIsSelectable
+
+
 def test_folder_tree_keeps_empty_ancestors_and_filters_the_whole_branch(window, tmp_path):
     from PySide6.QtCore import QPoint
 
