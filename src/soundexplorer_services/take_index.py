@@ -4,7 +4,7 @@ import os
 import sqlite3
 import time
 from concurrent.futures import CancelledError
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import astuple
 from threading import Lock
 
@@ -18,7 +18,7 @@ from .search_results import PAGE_SIZE, CompactRows, SearchResult, SingleLibraryS
 
 # Keep facet counts, incremental refreshes and overlapping searches from saturating the media drive.
 _media = Lock()
-_SCHEMA = """CREATE TABLE IF NOT EXISTS events (
+EVENT_SCHEMA = """CREATE TABLE IF NOT EXISTS events (
     path TEXT PRIMARY KEY, size INTEGER, stamp INTEGER, settings TEXT, rate INTEGER, data TEXT
 ) WITHOUT ROWID"""
 _GET = "SELECT rate,data FROM events WHERE path=? AND size=? AND stamp=? AND settings=?"
@@ -59,7 +59,7 @@ def _cache(path):
         if path:
             try:
                 db = sqlite3.connect(path, timeout=.2)
-                db.execute(_SCHEMA)
+                db.execute(EVENT_SCHEMA)
             except sqlite3.Error:
                 if db:
                     db.close()
@@ -78,6 +78,7 @@ class _TakeReader:
         self.cancel = cancel
         self.db = db
         self.pending = []
+        self.loop_indexes = []
 
     def check(self):
         if self.cancel.is_set():
@@ -103,6 +104,12 @@ class _TakeReader:
                     return found
             except sqlite3.Error:
                 self.db = None
+        for index in self.loop_indexes:
+            try:
+                if found := _read(index, key):
+                    return found
+            except sqlite3.Error:
+                continue
         rate, events = self.reads.call(detect_takes, path, self.settings, self.check)
         if not same_file_version(before, self.reads.call(os.stat, path)):
             raise ValueError("Source changed during detection.")
@@ -119,8 +126,19 @@ def take_reader(request, cancel):
         if cancel.is_set():
             raise CancelledError
     try:
-        with _cache(request.take_cache) as db:
+        with _cache(request.take_cache) as db, ExitStack() as stack:
             reader = _TakeReader(request, cancel, db)
+            if getattr(request, "loop_index_dir", None):
+                from .loop_index import index_path
+
+                for library in request.databases:
+                    try:
+                        path = index_path(library, {"loop_index_dir": request.loop_index_dir})
+                        if path.is_file():
+                            index = sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=.05)
+                            reader.loop_indexes.append(stack.enter_context(closing(index)))
+                    except (OSError, ValueError, sqlite3.Error):
+                        continue
             try:
                 yield reader
             finally:

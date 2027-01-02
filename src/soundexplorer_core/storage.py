@@ -549,6 +549,17 @@ class _PathCheck:
             self.cancel()
 
 
+def catalog_path(directory, filename: str) -> str:
+    if (
+        not isinstance(filename, str)
+        or Path(filename).name != filename
+        or Path(filename).suffix.lower() != ".db"
+        or filename.lower() in {"collections.db", "meta.db", "search_history.db"}
+    ):
+        raise sqlite3.DatabaseError("Invalid library file in catalog")
+    return os.path.join(directory, filename)
+
+
 class DBManager:
     # Bound idle handles and avoid speculative I/O on remote libraries.
     PREFLIGHT_MIN_ROWS = 20_000
@@ -610,14 +621,7 @@ class DBManager:
         return db
 
     def _catalog_path(self, filename: str) -> str:
-        if (
-            not isinstance(filename, str)
-            or Path(filename).name != filename
-            or Path(filename).suffix.lower() != ".db"
-            or filename.lower() in {"collections.db", "meta.db", "search_history.db"}
-        ):
-            raise sqlite3.DatabaseError("Invalid library file in catalog")
-        return os.path.join(self._dir, filename)
+        return catalog_path(self._dir, filename)
 
     def library_paths(self) -> tuple[str, ...]:
         rows = self._meta.execute("SELECT db_file FROM libraries ORDER BY name")
@@ -960,6 +964,7 @@ class LibraryQueries:
         fuzzy_groups = []
         enriched: list[list[tuple[str, list[str]]]] = []
         fields = []
+        requested = filters
         if interactive:
             groups, excluded, filters, fields = resolved_terms(query_text, filters)
             expression = ""
@@ -1082,6 +1087,15 @@ class LibraryQueries:
                 column = "loudness_rms" if key == "rms" else key
                 where.append(f"f.{column} BETWEEN ? AND ?")
                 parameters.extend((low, high))
+        # Natural-language constraints may narrow, but never widen, explicit
+        # bounds that the caller supplied independently of the search text.
+        if automation and interactive:
+            for key, operator, column in (("min_seconds", ">=", "duration"), ("max_seconds", "<=", "duration"),
+                                          ("channels", "=", "channels")):
+                value = getattr(requested, key)
+                if value and value != getattr(filters, key):
+                    where.append(f"f.{column} {operator} ?")
+                    parameters.append(value)
         if filters.channels:
             where.append("f.channels = ?")
             parameters.append(filters.channels)

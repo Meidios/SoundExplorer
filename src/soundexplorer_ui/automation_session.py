@@ -9,14 +9,15 @@ from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtNetwork import QLocalServer
-from PySide6.QtWidgets import QApplication, QCheckBox, QMessageBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QFileDialog, QMessageBox
 
 from soundexplorer_core.clips import RequestError
 from soundexplorer_core.storage import normalize_path
 from soundexplorer_mcp import MAX_REPLY, MAX_REQUEST, pipe_name
-from soundexplorer_mcp.schema import COLLECTION_WRITES, TOOLS, WORKSPACE_TOOLS
+from soundexplorer_mcp.schema import COLLECTION_WRITES, SELECTION_TOOLS, TOOLS, WORKSPACE_TOOLS
 from soundexplorer_services.automation import Session
 from soundexplorer_services.preferences import authorized_libraries
+from soundexplorer_services.sample_exchange import StagedAudio
 from soundexplorer_ui.i18n import tr
 from soundexplorer_ui.results import TableSelection
 
@@ -105,14 +106,25 @@ class AutomationHub(QObject):
         cfg = w._settings
         permissions = {
             k: cfg.get("mcp_" + k) is True
-            for k in ("workspace", "collections", "playback", "audio", "reaper", "render")
+            for k in ("workspace", "collections", "playback", "audio", "handoff", "reaper", "render")
         }
+        if name == "register_reference_audio" and cfg.get("mcp_matching", True) is not True:
+            raise RequestError("Offline matching disabled.")
         if name in WORKSPACE_TOOLS and not permissions["workspace"]:
             raise RequestError("Workspace control disabled.")
         if name in COLLECTION_WRITES and not permissions["collections"]:
             raise RequestError("Enable Create and add to collections in Settings > Integrations.")
         if (name in COLLECTION_WRITES or name == "open_collection") and not libs:
             raise RequestError("Authorize a library in Settings > Integrations.")
+        if name in ("prepare_audio_transfer", "commit_audio_transfer") and not permissions["handoff"]:
+            raise RequestError("Source WAV export disabled.")
+        if name in SELECTION_TOOLS or name == "register_reference_audio":
+            if not libs or cfg.get("mcp_enabled") is not True:
+                raise RequestError("Authorize a library in Settings > Integrations.")
+            if name in SELECTION_TOOLS:
+                if not 1 <= w.tbl.selection_count() <= 8:
+                    raise RequestError("Select between one and eight sources.")
+                use_selection = True
         if name == "audition" and not permissions["playback"]:
             raise RequestError("Playback disabled.")
         if name == "preview_audio" and not permissions["audio"]:
@@ -125,9 +137,10 @@ class AutomationHub(QObject):
             folder=w.wav._transfer_dir,
             segment_cache=w._wave_store.take_cache,
             shared=self.paths.data / "collections.db",
-            public=dict(permissions=permissions),
+            settings=cfg.copy(),
+            public=dict(permissions=permissions, backend="desktop"),
         )
-        if name in ("search_sounds", "find_similar"):
+        if name in ("search_sounds", "find_similar", "find_similar_reference"):
             ctx["shared"] = Path(w.db.path).parent / "collections.db"
         if name == "get_library_permissions":
             ctx["public"].update(
@@ -146,6 +159,11 @@ class AutomationHub(QObject):
                 selected = []
             ctx["selected"] = selected[:100]
             ctx["public"]["selected_count"] = len(selected)
+        if name in SELECTION_TOOLS and len(selected) == 1:
+            if w._preview.pending:
+                raise RequestError("Wait for the waveform to load.")
+            if w._loaded_fp == selected[0][1]:
+                ctx["wave_range"] = w.wav.timeline.selection
         if name == "get_context":
             if w._lib_name in libs:
                 ctx["public"].update(
@@ -238,6 +256,35 @@ class Client(QObject):
             self.hub.confirming = False
             box.deleteLater()
 
+    def choose_reference(self):
+        return QFileDialog.getOpenFileName(self.w, tr("Choose a local reference WAV"), "", "WAV (*.wav *.WAV)")[0]
+
+    def confirm_audio_transfer(self, plan, folder):
+        lines = [tr("Export these layers in order to the shared Transfer folder?")]
+        for i, item in enumerate(plan["items"], 1):
+            lines.append(
+                f"{i}. {self.session.assets[item['asset_id']].path}\n"
+                f"[{item['start_frame']}, {item['end_frame']}) · {item['sample_rate']} Hz · "
+                f"{item['channels']} ch · {item['subtype']}"
+            )
+        lines.extend([str(Path(folder) / plan["transfer_id"]),
+                      tr("Other local applications can read these files. Revoking access cannot recall copies.")])
+        box = QMessageBox(self.w)
+        box.setWindowTitle(tr("Confirm original audio export"))
+        box.setTextFormat(Qt.PlainText)
+        box.setText("\n\n".join(lines))
+        box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        try:
+            return box.exec() == QMessageBox.Ok
+        finally:
+            box.deleteLater()
+
+    def check_selection(self):
+        current = self.hub.snapshot(self.name)
+        if any(self.ctx.get(k) != current.get(k) for k in ("libraries", "selected", "folder", "wave_range")):
+            raise RequestError("Permissions, selection or Transfer folder changed. Select again.")
+
     def state(self):
         w = self.w
         return (
@@ -283,6 +330,18 @@ class Client(QObject):
                 self.original = self.state()
             if self.name in ("open_collection", "add_to_collection"):
                 ctx["collection"] = self.collection_target()
+            if self.name == "register_reference_audio":
+                ctx["chosen_wav"] = self.choose_reference()
+                if not ctx["chosen_wav"]:
+                    raise RequestError("Reference cancelled.")
+            if self.name == "commit_audio_transfer":
+                plan = self.session.exchange.pending(p, ctx)
+                if not self.confirm_audio_transfer(plan, ctx["folder"]):
+                    self.session.exchange.plan = None
+                    raise RequestError("Export cancelled.")
+                self.ctx = ctx
+                self.check_selection()
+                ctx["confirmed"] = True
             if self.name == "commit_reaper_transfer":
                 entry = self.session.plans[p.plan_id]
                 if entry["result"]["status"] == "prepared":
@@ -335,10 +394,13 @@ class Client(QObject):
 
     @Slot(object)
     def completed(self, work):
-        if self.session.cancel.is_set():
-            self.deleteLater()
-            return
+        value = None
         try:
+            if self.session.cancel.is_set():
+                self.deleteLater()
+                if not work.cancelled() and work.exception() is None:
+                    value = work.result()
+                return
             value = work.result()
             if self.ctx["libraries"] != self.hub.libraries():
                 raise RequestError("Library access changed. Repeat the search.")
@@ -360,7 +422,14 @@ class Client(QObject):
             if self.hub.busy is self:
                 if self.state() != self.original or QApplication.activeModalWidget():
                     raise RequestError("Workspace changed. Select again.")
-                if self.name == "add_to_collection":
+                if self.name in SELECTION_TOOLS or self.name == "register_reference_audio":
+                    self.check_selection()
+                    if self.name == "commit_audio_transfer":
+                        if not self.socket.isValid() or self.w._closing:
+                            raise RequestError("Session closed.")
+                        value = value.publish()
+                    self.reply(value)
+                elif self.name == "add_to_collection":
                     self.add_to_collection(value)
                 elif self.name == "select_results":
                     self.select_results(value)
@@ -376,6 +445,9 @@ class Client(QObject):
             self.reply(
                 dict(error=f"{self.name} failed ({type(e).__name__}). Check media availability and project state.")
             )
+        finally:
+            if isinstance(value, StagedAudio):
+                value.temporary.cleanup()
 
     def add_to_collection(self, assets):
         w = self.w

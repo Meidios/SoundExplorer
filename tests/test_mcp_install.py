@@ -280,7 +280,8 @@ def test_settings_buttons_do_not_grant_access_or_save_other_settings(monkeypatch
         assert f"v{__version__}" in row.status.text()
         assert "soundexplorer" in servers(client)
         assert dialog.connection_note.text() == "Offline"
-        for key in ("mcp_enabled", "mcp_audio", "mcp_reaper", "mcp_render", "mcp_collections"):
+        assert dialog.fields["mcp_enabled"]() and dialog.fields["mcp_background"]()
+        for key in ("mcp_audio", "mcp_reaper", "mcp_render", "mcp_collections", "mcp_handoff"):
             assert not dialog.fields[key]()
     QTest.mouseClick(buttons["Copy MCP configuration"], Qt.LeftButton)
     assert json.loads(app.clipboard().text()) == {"mcpServers": servers(CODEX)}

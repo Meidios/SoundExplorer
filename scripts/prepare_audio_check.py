@@ -68,8 +68,8 @@ def seed_library(root, include_long):
 
     paths = RuntimePaths.discover()
     paths.ensure_writable_directories()
-    if not Preferences(paths).save_config({"auto_play": False}):
-        raise OSError("Could not disable auto-play for the test library.")
+    if not Preferences(paths).save_config({"auto_play": False, "mcp_enabled": False, "mcp_background": False}):
+        raise OSError("Could not disable auto-play and MCP in the test library.")
     manager = DBManager(paths.data)
     try:
         db = manager.open("Default DB")

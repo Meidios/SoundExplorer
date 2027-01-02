@@ -24,6 +24,7 @@ class Page(Params):
 
 class Search(Page):
     query: str = ""
+    match_mode: Literal["auto", "exact", "prefix", "natural"] = "auto"
     exclude: list[Id] = Field(default_factory=list, max_length=16)
     libraries: list[Id] | None = Field(default=None, min_length=1, max_length=64)
     collection_id: int | None = None
@@ -57,6 +58,41 @@ class SegmentSearch(Search):
 
 class Similar(Search):
     asset_id: Id
+
+
+class Reference(Params):
+    start_frame: Frame = 0
+    end_frame: Frame | None = None
+
+
+class SuppliedWav(Reference):
+    wav_base64: str = Field(min_length=44, max_length=11_184_812, repr=False)
+
+
+class LoopSlices(Page):
+    query: str = ""
+    libraries: list[Id] | None = Field(default=None, min_length=1, max_length=64)
+    reference_id: Id | None = None
+
+
+class SimilarReference(Search):
+    reference_id: Id
+
+
+class PrepareAudio(Params):
+    selection_id: Id
+    asset_ids: list[Id] | None = Field(default=None, min_length=1, max_length=8)
+    clip_ids: list[Id] | None = Field(default=None, min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def one_order(self):
+        if self.asset_ids and self.clip_ids:
+            raise ValueError("Choose either ordered assets or ordered clips.")
+        return self
+
+
+class CommitAudio(Params):
+    transfer_id: Id
 
 
 class Assets(Params):
@@ -227,10 +263,32 @@ class PrepareLoop(Params):
     items: list[Placement] = Field(min_length=1, max_length=100)
 
 
-WORKSPACE_TOOLS = {"show_results", "select_results", "open_collection", "select_clip", "select_segment", "audition"}
+SELECTION_TOOLS = {"get_candidate_selection", "prepare_audio_transfer", "commit_audio_transfer"}
+WORKSPACE_TOOLS = SELECTION_TOOLS | {"register_reference_audio"} | {"show_results", "select_results", "open_collection", "select_clip", "select_segment", "audition"}
 COLLECTION_WRITES = {"create_collection", "add_to_collection"}
 
 TOOLS = {
+    "register_reference_wav": (
+        SuppliedWav,
+        "Use WAV bytes supplied by the user (base64, max 8 MiB, range <=30 s). No path or UI. "
+        "Use the returned session reference_id with find_similar_reference or search_loop_slices.",
+    ),
+    "search_loop_slices": (
+        LoopSlices,
+        "Search previously analyzed Loop takes by file name and acoustic tags, optionally ranked against "
+        "a reference_id. Returns source frames [start,end), not audio. Run Loop analysis first.",
+    ),
+    "register_reference_audio": (
+        Reference,
+        "Ask the user to pick a local WAV. Analyze a range [start_frame,end_frame) up to 30s. No path input.",
+    ),
+    "find_similar_reference": (SimilarReference, "Rank authorized analyzed files against a session reference_id."),
+    "get_candidate_selection": (Params, "Snapshot 1-8 selected sources in table order, including a single waveform range. This is not approval to export."),
+    "prepare_audio_transfer": (
+        PrepareAudio,
+        "Preview a source WAV transfer. Use selection_id and optionally ordered asset_ids or clip_ids covering exactly the selection. No writes.",
+    ),
+    "commit_audio_transfer": (CommitAudio, "Ask for desktop confirmation and export once to a relative directory under Transfer. Never retry automatically."),
     "get_library_permissions": (
         Params,
         "Read saved authorization for each library and MCP permissions in Settings > Integrations.",
@@ -251,7 +309,7 @@ TOOLS = {
     ),
     "search_sounds": (
         Search,
-        "Search allowed libraries. FTS words AND, | OR, quoted phrases, -exclusions. Duration bounds filter whole files. Reuse filters and increment offset to page.",
+        "Search authorized libraries. Auto recognizes Chinese queries, otherwise FTS words AND, | OR, quotes, -exclusions. Use natural for desktop parsing, prefix for word prefixes, exact for legacy FTS. Duration filters whole files.",
     ),
     "find_similar": (Similar, "Rank matching analyzed files by acoustic distance to an asset. Excludes the reference."),
     "find_similar_segments": (
@@ -273,11 +331,11 @@ TOOLS = {
     ),
     "show_results": (
         Show,
-        "Show a search page, ordered assets or clips in a temporary tab. Optional reasons match input order.",
+        "Show a file or segment page, ordered assets or clips. Segment pages group ranges per file. Optional reasons match input order.",
     ),
     "select_results": (
         SelectResults,
-        "Select rows without playback. Supply one search_id page or up to 100 asset_ids. Opens a candidate tab if needed.",
+        "Select source files without playback. Segment pages select distinct files. Use select_segment for one exact range.",
     ),
     "select_clip": (Select, "Open and select the clip's exact waveform range without playing."),
     "select_segment": (SelectSegment, "Open the exact source-frame range of a segment search hit without playing."),

@@ -53,7 +53,7 @@ from soundexplorer_services.update_policy import GITHUB
 
 from . import theme
 from .controls import AccentCheckBox, ElidedLabel, SettingsAction
-from .i18n import tr
+from .i18n import is_chinese, tr
 from .icons import icon
 from .shortcut_page import ShortcutPage
 from .signal_preview import SignalPreview
@@ -878,7 +878,17 @@ class SettingsDialog(QDialog):
 
     def _integrations(self, layout, parent):
         form = form_for(layout, tr("Local MCP server"))
-        enable = self._check(form, "mcp_enabled", tr("Enable agent connections"), False)
+        enable = self._check(form, "mcp_enabled", tr("Enable agent connections"))
+        background = self._check(form, "mcp_background", tr("Allow background search when the window is closed"))
+        background.setToolTip(tr("Authorized libraries only. The worker exits after 90 idle seconds. No playback or exports."))
+        matching = self._check(form, "mcp_matching", "允许 AI 离线匹配参考 WAV 和 Loop 切片" if is_chinese()
+                               else "Allow offline WAV and Loop matching")
+        matching.setToolTip("仅匹配授权库，不授予音频导出权限。" if is_chinese()
+                            else "Authorized libraries only. Does not grant audio export.")
+        matching.setEnabled(enable.isChecked())
+        enable.toggled.connect(matching.setEnabled)
+        background.setEnabled(enable.isChecked())
+        enable.toggled.connect(background.setEnabled)
         self.connection_note = note("")
         form.addRow(tr("Current status"), self.connection_note)
         self.pending_note = note("", "warning")
@@ -930,6 +940,7 @@ class SettingsDialog(QDialog):
         self._check(form, "mcp_collections", tr("Create and add to collections"), False)
         self._check(form, "mcp_playback", tr("Control local playback"))
         self._check(form, "mcp_audio", tr("Share audio previews with clients"), False)
+        self._check(form, "mcp_handoff", tr("Allow confirmed source WAV exports to Transfer"), False)
         form = form_for(layout, "REAPER")
         reaper = self._check(form, "mcp_reaper", tr("Connect to REAPER"), False)
         self._check(form, "mcp_render", tr("Allow approved WAV exports"), False)
