@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEasingCurve, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -85,6 +85,8 @@ class SpaceView(QWidget):
         self.last_pick = 0
         self.current = self.reference = self.hover = None
         self.neighbors = []
+        self.strip_offset = 0
+        self._wheel_delta = 0.
         self.controls = []
         self.ring = motion.Tween(self)
         self.zoom_motion = motion.Tween(self, self._zoom_frame)
@@ -179,6 +181,8 @@ class SpaceView(QWidget):
         self.xy = self.positions = self.targets = self.screen_x = self.screen_y = None
         self.active = self.matches = self.codes = None
         self.neighbors = []
+        self.strip_offset = 0
+        self._wheel_delta = 0.
         self.controls = []
         self.update()
 
@@ -380,18 +384,19 @@ class SpaceView(QWidget):
     def sync_selection(self):
         if self.index is None:
             return
-        paths = self.w.tbl.get_selected_paths()
-        keys = self.w.tbl.get_selected_keys()
-        if self.segment_mode:
+        if self.w.tbl.selection_count() != 1:
+            selected = None
+        elif self.segment_mode:
+            key = self.w.tbl.get_selected_keys()[0]
             selected = next(
                 (
                     i for i, record in enumerate(self.index.records or ())
-                    if len(keys) == 1 and record.get("segment_id") == keys[0]
+                    if record.get("segment_id") == key
                 ),
                 None,
             )
         else:
-            selected = self.index.keys.get(normalize_path(paths[0])) if len(paths) == 1 else None
+            selected = self.index.keys.get(normalize_path(self.w.tbl.get_selected_paths()[0]))
         self.current = selected if selected is not None and self.matches[selected] else None
         self.reset_reference()
 
@@ -405,6 +410,8 @@ class SpaceView(QWidget):
             self.strip_motion.to(0, motion.CONFIRM_MS, start=1., curve=QEasingCurve.InQuad)
         self.reference = self.current
         self.neighbors = []
+        self.strip_offset = 0
+        self._wheel_delta = 0.
         self.controls = [control for control in self.controls if control[1] != "compare"]
         if self.current is not None:
             self.rank_timer.start()
@@ -418,7 +425,7 @@ class SpaceView(QWidget):
 
     def _capture_strip(self):
         footer = self._footer_height()
-        if footer and self.isVisible() and self.drag is None and not motion.reduced(self):
+        if footer >= 44 and self.isVisible() and self.drag is None and not motion.reduced(self):
             return self.grab(QRect(0, self.height() - footer, self.width(), footer))
         return None
 
@@ -456,6 +463,8 @@ class SpaceView(QWidget):
         self.w._audition.request(self.w._settings["auto_play"], 140, sweep=True)
         if not compare:
             self.reset_reference(feedback=feedback)
+        else:
+            self._follow_comparison()
         if feedback:
             self.ring.to(0, motion.CONFIRM_MS, start=1.)
         else:
@@ -465,6 +474,8 @@ class SpaceView(QWidget):
     def resizeEvent(self, event):
         self._cancel_transitions()
         self.layer = None
+        self.controls = []
+        self._follow_comparison()
         super().resizeEvent(event)
 
     def draw_map(self):
@@ -544,7 +555,7 @@ class SpaceView(QWidget):
             self.paint(painter)
 
     def _footer_height(self):
-        return 62 if self.height() > 240 else 44 if self.height() >= 200 else 0
+        return 62 if self.height() > 240 else 44 if self.height() >= 200 else 36
 
     def paint(self, p):
         p.setRenderHint(QPainter.Antialiasing)
@@ -561,8 +572,7 @@ class SpaceView(QWidget):
                 p.restore()
                 self.legend(p)
                 self.navigation(p)
-                if footer:
-                    self.strip(p, height - footer)
+                self.strip(p, height - footer)
                 self.controls = []
                 return
             if self.w.searchNotice.isHidden():
@@ -599,13 +609,12 @@ class SpaceView(QWidget):
         p.restore()
         self.legend(p)
         self.navigation(p)
-        if footer:
-            self.strip(p, height - footer)
-            if self.prior_strip is not None:
-                p.save()
-                p.setOpacity(self.strip_motion.level)
-                p.drawPixmap(0, height - footer, self.prior_strip)
-                p.restore()
+        self.strip(p, height - footer)
+        if self.prior_strip is not None:
+            p.save()
+            p.setOpacity(self.strip_motion.level)
+            p.drawPixmap(0, height - footer, self.prior_strip)
+            p.restore()
 
     def callout(self, p, i):
         x, y = self.xy[i]
@@ -691,17 +700,17 @@ class SpaceView(QWidget):
             )
 
     def navigation(self, p):
-        end = self.area.bottom() - 12
+        step = min(32, (self.area.height() - 6) / 3)
+        height = 3 * step + 2
+        end = self.area.bottom() - min(12, (self.area.height() - height) / 2)
         x = self.width() - 44
-        if self.area.height() < 145:
-            end -= 2
-        r = QRectF(x, end - 98, 32, 98)
+        r = QRectF(x, end - height, 32, height)
         field = theme.colors.field if theme.signal else "#ee28292c"
         box(p, r, field, 8, theme.colors.line if theme.signal else "#404145")
         for j, (key, action, tip) in enumerate(
             [("plus", "in", tr("Zoom in")), ("minus", "out", tr("Zoom out")), ("fit_space", "fit", tr("Fit all sounds"))]
         ):
-            target = QRectF(x, r.y() + 1 + j * 32, 32, 32)
+            target = QRectF(x, r.y() + 1 + j * step, 32, step)
             symbol(p, key, target.center().x(), target.center().y(), "#d7d9dc", 17)
             self.controls.append((target, action, None, tip))
         if self.zoom > 1:
@@ -709,10 +718,32 @@ class SpaceView(QWidget):
             box(p, scale_rect, field)
             label(p, scale_rect, f"{self.zoom:.1f}×", INK)
 
+    def _strip_slots(self):
+        return max(2, min(13, (self.width() - 94) // 80))
+
+    def _follow_comparison(self):
+        slots = self._strip_slots()
+        offset = min(self.strip_offset, max(0, len(self.neighbors) - slots))
+        if self.current in self.neighbors:
+            position = self.neighbors.index(self.current)
+            offset = max(0, position - slots + 1, min(offset, position - 1))
+        if offset != self.strip_offset:
+            self.strip_offset = offset
+            self.controls = [control for control in self.controls if control[1] != "compare"]
+
+    def _step_comparison(self, step):
+        if not self.neighbors or self.current not in self.neighbors:
+            return
+        position = (self.neighbors.index(self.current) + step) % len(self.neighbors)
+        self.hover = None
+        self.strip_motion.stop()
+        self._release_strip()
+        self.choose(self.neighbors[position], compare=True)
+
     def strip(self, p, y):
         width = self.width()
         height = self.height() - y
-        pad = 10 if height == 62 else 6
+        pad = 10 if height == 62 else 6 if height == 44 else 4
         p.fillRect(QRectF(0, y, width, 1), QColor("#343537"))
         label(p, QRectF(13, y, 62, height), tr("Similar"), "#dddddf", 13, 600)
         if not self.neighbors:
@@ -728,9 +759,11 @@ class SpaceView(QWidget):
                 Qt.AlignVCenter | Qt.AlignLeft,
             )
             return
-        slots = max(2, min(13, int((width - 94) / 80)))
+        slots = self._strip_slots()
         step = (width - 94) / slots
-        for pos, i in enumerate(self.neighbors[:slots]):
+        start = self.strip_offset + 1
+        visible = [self.neighbors[0], *self.neighbors[start:start + slots - 1]]
+        for pos, i in enumerate(visible):
             rect = QRectF(84 + step * pos, y + pad, step - 6, height - 2 * pad)
             color = self.color(i)
             active = self.current == i
@@ -759,6 +792,7 @@ class SpaceView(QWidget):
             else:
                 label(p, bounds, Path(row["name"]).stem, MUTED, 11)
             tip = (tr("Reference · ") if pos == 0 else "") + row["name"]
+            tip += "\n" + tr("Wheel or arrow keys to compare · Drag across cards to audition")
             self.controls.append((rect, "compare", i, tip))
 
     def hit(self, point):
@@ -805,9 +839,21 @@ class SpaceView(QWidget):
         self.update()
 
     def wheelEvent(self, e):
-        if self.index is not None and self.area.contains(e.position()):
+        if self.index is not None and self.neighbors and e.position().y() >= self.height() - self._footer_height():
+            pixels = e.pixelDelta()
+            delta = pixels if not pixels.isNull() else e.angleDelta()
+            movement = delta.x() if abs(delta.x()) > abs(delta.y()) else delta.y()
+            self._wheel_delta -= movement / (40 if not pixels.isNull() else 120)
+            steps = int(self._wheel_delta)
+            if steps:
+                self._wheel_delta -= steps
+                self._step_comparison(steps)
+            e.accept()
+        elif self.index is not None and self.area.contains(e.position()):
             self.zoom_at(np.array(e.position().toTuple()), 1.2 ** (e.angleDelta().y() / 120))
             e.accept()
+        else:
+            e.ignore()
 
     def mousePressEvent(self, e):
         self.setFocus()
@@ -831,8 +877,7 @@ class SpaceView(QWidget):
                 self.strip_motion.stop()
                 self._release_strip()
             self.choose(value, compare=action == "compare", feedback=True)
-            if action == "pick":
-                self.drag = "sweep"
+            self.drag = "sweep" if action == "pick" else "compare"
         elif action == "color":
             self.using_ucs = not self.using_ucs
             self.solo = None
@@ -860,8 +905,9 @@ class SpaceView(QWidget):
         self.setCursor(
             Qt.PointingHandCursor if action != "pan" else Qt.OpenHandCursor if self.zoom > 1 else Qt.ArrowCursor
         )
-        if self.drag == "sweep":
-            self.pending = value if action == "pick" and value != self.current else None
+        if self.drag in ("sweep", "compare"):
+            target = "pick" if self.drag == "sweep" else "compare"
+            self.pending = value if action == target and value != self.current else None
             if self.pending is not None and self.ring.level:
                 self.ring.snap()
                 self.strip_motion.stop()
@@ -879,17 +925,18 @@ class SpaceView(QWidget):
             self.update()
 
     def sweep(self):
-        if self.pending is not None and self.drag == "sweep":
-            self.choose(self.pending)
+        if self.pending is not None and self.drag in ("sweep", "compare"):
+            self.choose(self.pending, compare=self.drag == "compare")
         self.pending = None
 
     def mouseReleaseEvent(self, e):
         self.sweep_timer.stop()
         self.pending = None
-        if self.drag == "sweep":
+        if self.drag in ("sweep", "compare"):
             action, value, _ = self.hit(e.position())
-            if action == "pick" and value != self.current:
-                self.choose(value)
+            target = "pick" if self.drag == "sweep" else "compare"
+            if action == target and value != self.current:
+                self.choose(value, compare=self.drag == "compare")
         self.drag = None
         self.unsetCursor()
         if self.deferred_map is not None:
@@ -899,13 +946,16 @@ class SpaceView(QWidget):
         self.hover = self.pending = None
         self.update()
 
+    def event(self, event):
+        if (event.type() == QEvent.ShortcutOverride and event.key() in (Qt.Key_Left, Qt.Key_Right)
+                and not event.modifiers() and self.current in self.neighbors):
+            event.accept()
+            return True
+        return super().event(event)
+
     def keyPressEvent(self, e):
-        if e.key() in (Qt.Key_Up, Qt.Key_Down) and self.current in self.neighbors:
-            slots = max(2, min(13, int((self.width() - 94) / 80)))
-            step = 1 if e.key() == Qt.Key_Down else -1
-            index = (self.neighbors.index(self.current) + step) % min(slots, len(self.neighbors))
-            self.hover = None
-            self.choose(self.neighbors[index], compare=True)
+        if e.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and self.current in self.neighbors:
+            self._step_comparison(1 if e.key() in (Qt.Key_Down, Qt.Key_Right) else -1)
         elif e.key() == Qt.Key_Escape:
             self.solo = None
             self.recolor()

@@ -8,17 +8,25 @@ from .i18n import tr
 from .icons import menu_icon
 
 
-def collection_menu(menu, window, paths):
+def collection_menu(menu, window, paths=None, *, source=None, folder=""):
+    def add(target=None):
+        if source:
+            window._store_collection_scope(target, source, folder)
+        elif target is not None:
+            window._store_collection_paths(target, paths)
+        else:
+            window._new_collection_for_paths(paths)
+
     targets = menu.addMenu(menu_icon("collection_add"), tr("Add to Collection"))
     targets.setObjectName("contextMenu")
     for cid, name in window.coldb.list_collections():
         targets.addAction(
             menu_icon("collection_add"), name.replace("&", "&&"),
-            lambda checked=False, target=cid: window._store_collection_paths(target, paths),
+            lambda checked=False, target=cid: add(target),
         )
     if not targets.isEmpty():
         targets.addSeparator()
-    targets.addAction(menu_icon("plus"), tr("New collection…"), lambda: window._new_collection_for_paths(paths))
+    targets.addAction(menu_icon("plus"), tr("New collection…"), lambda: add())
 
 
 class _CollectionDelegate(QStyledItemDelegate):

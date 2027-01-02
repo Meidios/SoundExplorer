@@ -411,6 +411,60 @@ def mapped_sound(path, i):
     )
 
 
+def test_space_narrow_strip_tracks_all_neighbors_and_preserves_reference(window, tmp_path, monkeypatch):
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QWheelEvent
+
+    wait_results(window, 0)
+    monkeypatch.setattr(window._audition, "request", MagicMock())
+    window.db.upsert_many(mapped_sound(tmp_path / f"Hit_{index:02}.wav", index) for index in range(29))
+    window._refresh()
+    wait_results(window, 29)
+    window.bSpace.click()
+    space = window.space
+    space.setFixedSize(640, 154)
+    until(lambda: space.layer is not None and space.count == 29)
+    space.choose(0)
+    until(lambda: len(space.neighbors) == 13)
+    neighbors = list(space.neighbors)
+
+    def cards():
+        space.repaint()
+        return [(rect.center().toPoint(), value) for rect, action, value, _ in space.controls if action == "compare"]
+
+    def wheel(angle, pixels=QPoint()):
+        point = QPointF(cards()[1][0])
+        event = QWheelEvent(point, space.mapToGlobal(point), pixels, angle, Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        QApplication.sendEvent(space, event)
+        assert event.isAccepted()
+
+    assert len(cards()) < 13
+    original_zoom = space.zoom
+    wheel(QPoint(0, -120))
+    assert space.current == neighbors[1]
+    wheel(QPoint(-120, 0))
+    assert space.current == neighbors[2]
+    wheel(QPoint(), QPoint(40, 0))
+    assert space.current == neighbors[1] and space.zoom == original_zoom
+    for candidate in neighbors[2:]:
+        QTest.keyClick(space, Qt.Key_Right)
+        visible = [value for _, value in cards()]
+        assert visible[0] == space.reference == neighbors[0]
+        assert candidate == space.current and candidate in visible
+    QTest.keyClick(space, Qt.Key_Down)
+    assert space.current == neighbors[0] and space.strip_offset == 0
+    QTest.keyClick(space, Qt.Key_Left)
+    assert space.current == neighbors[-1] and space.strip_offset > 0
+    controls = cards()
+    QTest.mousePress(space, Qt.LeftButton, pos=controls[1][0])
+    QTest.mouseMove(space, controls[2][0])
+    QTest.mouseRelease(space, Qt.LeftButton, pos=controls[3][0])
+    assert space.current == controls[3][1] and space.reference == neighbors[0]
+    space.setFixedWidth(1250)
+    until(lambda: space.strip_offset == 0)
+    assert [value for _, value in cards()] == neighbors
+
+
 def test_space_sweep_compare_filter_and_restore(window, tmp_path, preview_output):
     import numpy as np
     import soundfile as sf
@@ -576,14 +630,15 @@ def test_space_dense_zoom_at_viewport_edges(window, tmp_path):
     window.bSpace.click()
     space = window.space
     until(lambda: space.layer is not None)
-    # At low heights the map runs right to the last pixel. Keep the bulk rasterizer active.
     space.setFixedHeight(184)
     QApplication.processEvents()
     space.index.coords[:] = np.random.default_rng(0).uniform(0.35, 0.65, (2400, 2))
     space.index.coords[0] = [0.5, 0.5 + (0.5 - 0.001) / (2 * 0.82)]
     space.zoom_at(space.center, 2)
-    space.draw_map()
-    assert space.xy[0, 1] > space.height() - 1 and len(space.targets) == 2400
+    for bottom in (space.height() - space._footer_height(), space.height()):
+        space.area.setBottom(bottom)
+        space.draw_map()
+        assert bottom - 1 < space.xy[0, 1] < bottom and len(space.targets) == 2400
 
 
 def test_search_sort_history_and_thumbnails(window, tmp_path, app_module):
@@ -1187,7 +1242,8 @@ def test_service_boundaries():
 @pytest.mark.parametrize("mode", ["dark", "light", "contrast", "graphite", "signal"])
 def test_workspace_theme_and_vector_icons(window, mode):
     from PySide6.QtCore import QSize
-    from PySide6.QtGui import QColor, QIcon
+    from PySide6.QtGui import QColor, QIcon, QPalette
+    from PySide6.QtWidgets import QToolTip
 
     from soundexplorer_ui import theme
     from soundexplorer_ui.icons import PATHS, icon, renderer
@@ -1210,6 +1266,10 @@ def test_workspace_theme_and_vector_icons(window, mode):
         assert theme.contrast(QColor(*theme.ACCENT_RGB), theme.CANVAS) >= 4.5
     window._settings.update(theme=mode, accent_color="#3d6e3d")
     window._apply_theme()
+    tooltip = QToolTip.palette()
+    for group in (QPalette.Active, QPalette.Inactive, QPalette.Disabled):
+        assert tooltip.color(group, QPalette.ToolTipText) == QColor(theme.colors.ink)
+        assert tooltip.color(group, QPalette.ToolTipBase) == QColor(theme.colors.surface)
     assert not window.grab().isNull()
     for name in PATHS:
         assert renderer(name, theme.colors.ink).isValid()
@@ -2988,6 +3048,111 @@ def test_column_editor_from_regular_and_frozen_headers(window, app_module, monke
         header.customContextMenuRequested.emit(QPoint(12, 10))
         assert sort == (header.sortIndicatorSection(), header.sortIndicatorOrder())
     assert len(opened) == 2
+
+
+def test_folder_tree_lazy_expansion_and_library_state(window, tmp_path):
+    tree = window.folderTree
+    until(lambda: tree.topLevelItemCount() == 1)
+    window._settings["reduce_motion"] = True
+    roots = [tmp_path / name for name in ("First", "Second")]
+    counts = {str(root / f"Pack_{index:04}" / "Hits"): 2 for root in roots for index in range(600)}
+
+    def visit(library):
+        tree.begin_refresh(library)
+        assert tree.populate(counts, list(map(str, roots)), "") == 2400
+        return tree.topLevelItem(1)
+
+    first = visit("A")
+    assert first.childCount() == 0 and not first.isExpanded()
+    assert not tree.topLevelItem(2).isExpanded()
+    first.setExpanded(True)
+    assert 0 < first.childCount() < 600
+    other = visit("B")
+    assert not other.isExpanded()
+    tree.reveal(roots[1] / "Pack_0599" / "Hits")
+    until(lambda: tree.currentItem() and tree.currentItem().text(0) == "Hits (2)")
+    assert tree.topLevelItem(2).isExpanded()
+    restored = visit("A")
+    until(lambda: restored.childCount() == 600)
+    assert restored.isExpanded() and not tree.topLevelItem(2).isExpanded()
+    restored.setExpanded(False)
+    visit("B")
+    assert not visit("A").isExpanded()
+    tree.begin_refresh("C")
+    tree.populate({str(roots[0] / "A" / "B"): 1}, [str(roots[0])], "")
+    assert not tree.topLevelItem(1).isExpanded()
+
+
+def test_folder_only_and_recursive_collection_ignore_paging_and_search(window, app_module, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMenu
+
+    from soundexplorer_core.storage import AudioFilters
+
+    wait_results(window, 0)
+    root = tmp_path / "Pack_25%!"
+    loose = [root / "loose.wav", root / "loose2.wav"]
+    nested = [root / "Hits" / f"Hit_{index}.wav" for index in range(2306)]
+    outside = tmp_path / "PackX250!" / "elsewhere.wav"
+    missing = root / "missing.wav"
+    window.db.add_scan_root(str(root))
+    window.db.upsert_many(sample(path) for path in loose + nested + [missing, outside])
+    with window.db.conn:
+        window.db.conn.execute("UPDATE files SET is_missing=1 WHERE path=?", (str(missing),))
+    tree = window.folderTree
+    window._update_folder_tree()
+    until(lambda: tree.topLevelItemCount() == 3)
+    item = tree.topLevelItem(1)
+    point = tree.visualItemRect(item).center()
+
+    def only(menu, *_):
+        return next(action for action in menu.actions() if action.text() == "Show files in this folder only")
+
+    class FolderMenu(app_module.QMenu):
+        def exec(self, *_):
+            return only(self)
+
+    monkeypatch.setattr(app_module, "QMenu", FolderMenu)
+    window._fld_ctx(point)
+    wait_results(window, 2)
+    assert {row["path"] for row in window.tbl.model().rows} == set(map(str, loose))
+    assert window._filters.folder_only and AudioFilters.restore({"folder_only": True}) == window._filters
+    window.inp.setText("loose2")
+    window._refresh()
+    wait_results(window, 1)
+    cid, _ = window.coldb.create_collection("Pack")
+
+    def collect(menu, *_):
+        submenu = menu.findChild(QMenu, "contextMenu")
+        assert submenu.title() == "Add to Collection"
+        next(action for action in submenu.actions() if action.text() == "Pack").trigger()
+
+    monkeypatch.setattr(FolderMenu, "exec", collect)
+    window._fld_ctx(point)
+    assert set(window.coldb.get_collection_paths(cid)) == set(map(str, loose + nested))
+    window._fld_ctx(point)
+    assert window.coldb.get_collection_count(cid) == 2308
+    window.inp.clear()
+    window._sb_folder(item, 0)
+    wait_results(window, 2308)
+    assert not window._filters.folder_only
+    other = window.dbmgr.create("Other")
+    other.upsert(sample(outside))
+    other.conn.close()
+    window._populate_lib_list()
+    libraries = window.libList
+    target = next(libraries.item(index) for index in range(libraries.count()) if libraries.item(index).data(Qt.UserRole) == "Other")
+    window._lib_ctx(libraries.visualItemRect(target).center())
+    assert set(window.coldb.get_collection_paths(cid)) == set(map(str, loose + nested + [outside]))
+
+
+def test_indexed_collection_cancellation_rolls_back_new_collection(window, tmp_path):
+    wait_results(window, 0)
+    window.db.upsert_many(sample(tmp_path / f"clip_{index}.wav") for index in range(1400))
+    checks = MagicMock(side_effect=[None, None, InterruptedError])
+    with pytest.raises(InterruptedError):
+        window.coldb.add_indexed_files(window.db.path, "", None, "Cancelled", checks)
+    assert not window.coldb.list_collections()
+    assert not window.coldb.conn.execute("SELECT 1 FROM collection_items").fetchone()
 
 
 def test_folder_tree_keeps_empty_ancestors_and_filters_the_whole_branch(window, tmp_path):
@@ -5036,6 +5201,73 @@ def test_page_completion_preserves_selection_and_history(window, tmp_path, monke
     assert len(window.tbl.model().rows) == 751
 
 
+@pytest.mark.parametrize("override", [False, True])
+def test_select_all_across_pages_and_during_first_page(window, tmp_path, monkeypatch, override):
+    wait_results(window, 0)
+    monkeypatch.setattr(window, "_request_preview", MagicMock())
+    paths = [str(tmp_path / ("A" if index < 1000 else "B") / f"clip_{index:04}.wav") for index in range(2308)]
+    window.db.upsert_many(sample(Path(path)) for path in paths)
+    table = window.tbl
+    observed = []
+
+    def select_early(*_):
+        QTest.keyClick(table, Qt.Key_A, Qt.ControlModifier)
+        observed.append((table.rowCount(), table.selection_count()))
+        if override:
+            point = table.visualRect(table.model().index(5, COL_FILENAME)).center()
+            QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=point)
+
+    window._search.firstPage.connect(select_early)
+    window._refresh()
+    wait_results(window, len(paths))
+    window._search.firstPage.disconnect(select_early)
+    assert observed == [(500, 0)]
+    assert table.get_selected_paths() == ([paths[5]] if override else paths)
+    table.clearSelection()
+    QTest.keyClick(table, Qt.Key_A, Qt.ControlModifier)
+    assert table.selection_count() == len(paths) and table.get_selected_paths() == paths
+    table.clearSelection()
+    table.frozen.selectAll()
+    assert table.selection_count() == len(paths)
+    snapshot = table.snapshot()
+    assert snapshot.paths == tuple(paths)
+    assert 1500 not in table.model().rows._expanded
+    table.clearSelection()
+    table.restore_selection(snapshot)
+    assert table.get_selected_paths() == paths
+    window._folder_filter = str(tmp_path / "A")
+    window._refresh()
+    wait_results(window, 1000)
+    assert not table.get_selected_paths()
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_right_click_loads_silently_then_left_click_plays(window, tmp_path, monkeypatch, preview_output, frozen):
+    import numpy as np
+    import soundfile as sf
+
+    wait_results(window, 0)
+    window._settings["auto_play"] = True
+    monkeypatch.setattr(window.player, "_ensure_stream", lambda: True)
+    window.player._output_sr = 48000
+    window.player._output_ch = 2
+    path = tmp_path / "right.wav"
+    sf.write(path, np.zeros(4800, dtype=np.float32), 48000)
+    window.db.upsert(sample(path))
+    window._refresh()
+    wait_results(window, 1)
+    view = window.tbl.frozen if frozen else window.tbl
+    point = view.visualRect(view.model().index(0, COL_FILENAME)).center()
+    playing = []
+    window.player.playbackStateChanged.connect(playing.append)
+    QTest.mouseClick(view.viewport(), Qt.RightButton, pos=point)
+    until(lambda: window._loaded_fp == str(path))
+    assert True not in playing and not window.player.playing
+    QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=point)
+    until(lambda: window.player.playing)
+    assert playing.count(True) == 1
+
+
 def test_collection_and_favorites_wait_for_complete_results(window, tmp_path):
     from threading import Event
 
@@ -5358,6 +5590,12 @@ def test_list_waveform_geometry_follows_peaks_size_and_model_reset(window):
     updated = delegate._lines(5, peaks[::-1], 160, 40)
     assert updated[0].y1() != taller[0].y1()
     assert not delegate._lines(5, [], 160, 40)
+    for width in (124, 244, 484, 724):
+        transient = [[0.1, -0.1]] * 240
+        transient[123] = [1, -1]
+        lines = delegate._lines(6, transient, width, 40)
+        assert [line.x1() for line in lines] == list(range(2, width - 2))
+        assert min(line.y1() for line in lines) == 4 and max(line.y2() for line in lines) == 35
     for index in range(270):
         delegate._lines(index, peaks, 110, 30)
     assert len(delegate._geometry) == 256 and 0 not in delegate._geometry
@@ -6054,13 +6292,16 @@ def test_analysis_shutdown_waits_for_readers_and_preserves_updated_rows(window, 
         until(lambda: window._analysis_coordinator is None)
         assert window.db.total_count() == 0
         window._switch_lib(original)
+        window._work.resume()
+        assert window.db.path in window._work._paused_libraries
+        assert window._analysis_coordinator is None and not window._work._analysis_queue
     assert exited.is_set()
     with persisted_library(window) as db:
         assert db.get_by_path(str(paths[-1]))["analysis_state"] == "ready"
         assert len(db.pending_analysis()) == len(paths) - 1
 
 
-def test_returning_to_library_before_cancelled_read_exits_resumes_analysis(window, tmp_path, monkeypatch):
+def test_returning_to_library_during_read_finishes_it_once(window, tmp_path, monkeypatch):
     from threading import Event
 
     import numpy as np
@@ -6085,7 +6326,6 @@ def test_returning_to_library_before_cancelled_read_exits_resumes_analysis(windo
         if len(attempts) == 1:
             entered.set()
             release.wait(5)
-            raise OSError("interrupted read")
         return read(path, *args, **kwargs)
 
     monkeypatch.setattr(workers, "stream_waveform_and_prefix", blocked_once)
@@ -6096,21 +6336,20 @@ def test_returning_to_library_before_cancelled_read_exits_resumes_analysis(windo
     first = window._analysis_coordinator
     try:
         until(entered.is_set)
-        # Competing work on the same disk preempts the running read.
         other = window.dbmgr.open("Other")
         sf.write(tmp_path / "other.wav", np.zeros(4800, dtype=np.float32), 48000)
         other.upsert(dict(sample(tmp_path / "other.wav"), analysis_state="pending"))
         other.conn.close()
         window._switch_lib("Other")
-        until(lambda: first._stop)
+        until(lambda: first.draining)
         window._switch_lib(original)
         until(lambda: not window._resume_timer.isActive())
-        assert first._stop and first.isRunning()
+        assert not first._stop and first.isRunning()
         assert attempts == [str(audio)]
     finally:
         release.set()
-    until(lambda: window._analysis_coordinator is None and len(attempts) == 3)
-    assert attempts == [str(audio), str(audio), str(tmp_path / "other.wav")]
+    until(lambda: window._analysis_coordinator is None and len(attempts) == 2)
+    assert attempts == [str(audio), str(tmp_path / "other.wav")]
     assert window.db.get_by_path(str(audio))["analysis_state"] == "ready"
 
 
@@ -6855,6 +7094,25 @@ def test_switch_away_and_back_does_not_publish_a_cancelled_scan(window, tmp_path
     refresh.assert_not_called()
 
 
+def test_thumbnail_read_does_not_wait_for_search_and_directory_workers(window, tmp_path):
+    from threading import Event
+
+    wait_results(window, 0)
+    path = str(tmp_path / "first.wav")
+    window.db.upsert(sample(Path(path)))
+    release = Event()
+    workers = [window._search._pool.submit(release.wait, 8) for _ in range(2)]
+    replies = []
+    window._search.thumbnails.connect(lambda generation, images: replies.append(images))
+    try:
+        window._search.request_thumbnails({window.db.path: [path]})
+        until(lambda: bool(replies))
+        assert len(next(iter(replies[0].values()))) == 2
+        assert all(not worker.done() for worker in workers)
+    finally:
+        release.set()
+
+
 def test_slow_thumbnail_read_does_not_starve_search(window, tmp_path, monkeypatch):
     from threading import Event
 
@@ -7193,6 +7451,81 @@ def test_session_restores_layout_monitor_and_sort_independent_of_slots(window, a
     finally:
         reopened.close()
         until(lambda: reopened._closed)
+
+
+def test_highlighted_results_keep_visible_words_when_resizing(window):
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtWidgets import QStyleOptionViewItem
+
+    from soundexplorer_ui.results import COL_DESCRIPTION
+
+    wait_results(window, 0)
+    window._settings.update(theme="signal", auto_play=False)
+    window._apply_theme()
+    table = window.tbl
+    prefix = "GORE - WEAP - Hammer_Small_Whoosh"
+    name = prefix + "_Impact_NoGore_1.wav"
+    table.set_rows([dict(rows(1)[0], name=name, descr=name)])
+    table.set_highlight("weap whoosh hammer", window._filters)
+    option = QStyleOptionViewItem()
+    option.font = table.font()
+    prefix_width = table.fontMetrics().horizontalAdvance(prefix)
+
+    def render(view, column, width):
+        option.rect = QRect(0, 0, width, 30)
+        image = QImage(option.rect.size(), QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        with QPainter(image) as painter:
+            view.itemDelegate().paint(painter, option, table.model().index(0, column))
+        return image.copy(0, 0, prefix_width, image.height())
+
+    for view, column in ((table, COL_FILENAME), (table.frozen, COL_FILENAME), (table, COL_DESCRIPTION)):
+        full = render(view, column, table.fontMetrics().horizontalAdvance(name) + 60)
+        for width in range(prefix_width + 40, prefix_width + 100):
+            assert render(view, column, width) == full, (column, width)
+
+
+def test_filename_highlights_stay_visible_during_header_drag(window):
+    from PySide6.QtCore import QPoint
+
+    wait_results(window, 0)
+    window.resize(1500, 900)
+    window._settings.update(theme="signal", auto_play=False)
+    window._apply_theme()
+    table = window.tbl
+    name = "GORE - WEAP - Hammer_Small_Whoosh_Impact_NoGore_1.wav"
+    table.set_rows([dict(rows(1)[0], name=name)])
+    table.set_highlight("weap whoosh hammer", window._filters)
+    table.setColumnWidth(COL_FILENAME, 340)
+    QApplication.processEvents()
+    header = table.horizontalHeader()
+    left = header.sectionViewportPosition(COL_FILENAME)
+    origin = table.viewport().mapTo(window, QPoint(left, table.rowViewportPosition(0)))
+
+    def prefix():
+        frame = window.screen().grabWindow(int(window.winId()), origin.x(), origin.y(), 145, table.rowHeight(0))
+        assert not frame.isNull()
+        return frame.toImage()
+
+    wide = prefix()
+    handle = QPoint(left + header.sectionSize(COL_FILENAME) - 1, header.height() // 2)
+    QTest.mousePress(header.viewport(), Qt.LeftButton, pos=handle)
+    changes = []
+    try:
+        for width in [*range(165, 341), *range(339, 164, -1)]:
+            handle.setX(left + width - 1)
+            QTest.mouseMove(header.viewport(), handle, delay=0)
+            QApplication.processEvents()
+            assert table.columnWidth(COL_FILENAME) == width
+            current = prefix()
+            if not changes or changes[-1] != current:
+                changes.append(current)
+    finally:
+        QTest.mouseRelease(header.viewport(), Qt.LeftButton, pos=handle)
+    narrow = changes[0]
+    assert narrow != wide
+    assert changes == [narrow, wide, narrow]
 
 
 def test_search_highlight_options_apply_to_existing_results(window, app_module, monkeypatch):

@@ -331,8 +331,71 @@ def test_startup_cleanup_requires_installed_host(tmp_path, monkeypatch):
     install.cleanup_previous_update()
 
 
+@pytest.mark.parametrize("case", ["success", "version", "changed", "missing-hash", "cancel", "replaced"])
+def test_directory_build_stages_verified_worker(tmp_path, monkeypatch, offer, case):
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows handles")
+    import _winapi
+    from unittest.mock import MagicMock
+
+    from soundexplorer_services import update_install as install
+
+    application = tmp_path / "app" / "SoundExplorer.exe"
+    source = application.parent / "_internal" / install.WORKER
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"changed" if case == "changed" else b"verified")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    helper = cache / install.WORKER
+    helper.write_bytes(b"previous")
+    expected = hashlib.sha256(b"verified").hexdigest()
+    monkeypatch.setattr(sys, "executable", str(application))
+    if case != "missing-hash":
+        monkeypatch.setattr(sys, "_soundexplorer_update_sha256", expected, raising=False)
+    monkeypatch.setattr(install, "check_host", lambda: None)
+    monkeypatch.setattr(install, "update_root", lambda: cache)
+    version = MagicMock(return_value="3.0.0" if case == "version" else install.__version__)
+    monkeypatch.setattr(install, "_app_version", version)
+    launch = MagicMock()
+    launch.return_value.poll.return_value = None
+    monkeypatch.setattr(install.subprocess, "Popen", launch)
+    monkeypatch.setattr(_winapi, "WaitForSingleObject", lambda *args: _winapi.WAIT_OBJECT_0)
+    if case == "replaced":
+        copy_worker = install._copy_worker
+
+        def replace_after_copy(root, cancelled):
+            result = copy_worker(root, cancelled)
+            helper.write_bytes(b"replaced")
+            return result
+
+        monkeypatch.setattr(install, "_copy_worker", replace_after_copy)
+    if case == "success":
+        handoff = install.stage_helper(offer, {}, lambda: False)
+        try:
+            version.assert_called_once_with(source, (install.WORKER,))
+            assert helper.read_bytes() == source.read_bytes()
+            assert (cache / "latest.json").read_bytes() == offer.manifest
+            command = launch.call_args.args[0]
+            assert command[:5] == [str(helper), "--install-update", handoff.token, str(updates.os.getpid()), "0"]
+            assert launch.call_args.kwargs["cwd"] == cache
+            assert launch.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+        finally:
+            handoff.finish(False)
+    else:
+        with pytest.raises(updates.Cancelled if case == "cancel" else updates.UpdateError):
+            install.stage_helper(offer, {}, lambda: case == "cancel")
+        launch.assert_not_called()
+        if case != "replaced":
+            assert helper.read_bytes() == b"previous"
+            assert not (cache / "latest.json").exists()
+    assert not list(cache.glob("*.part"))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("case", ["success", "helper-timeout", "host-timeout", "changed", "setup-error"])
-def test_windows_update_commit_and_final_checks(tmp_path, monkeypatch, offer, case):
+def test_windows_update_commit_and_final_checks(tmp_path, monkeypatch, offer, case, legacy):
     import sys
 
     if sys.platform != "win32":
@@ -371,7 +434,7 @@ def test_windows_update_commit_and_final_checks(tmp_path, monkeypatch, offer, ca
     monkeypatch.setattr(_winapi, "WaitForMultipleObjects", wait)
     handoff = install.Handoff()
     pid = updates.os.getpid()
-    args = (handoff.token, pid, pid, hashlib.sha256(offer.manifest).hexdigest(), lambda text: None)
+    args = (handoff.token, pid, pid if legacy else "0", hashlib.sha256(offer.manifest).hexdigest(), lambda text: None)
     try:
         if case in ("changed", "host-timeout", "setup-error"):
             with pytest.raises(updates.UpdateError):
@@ -381,9 +444,9 @@ def test_windows_update_commit_and_final_checks(tmp_path, monkeypatch, offer, ca
     finally:
         handoff.finish(False)
     assert install.HOST_TIMEOUT * 1000 < install.COMMIT_TIMEOUT_MS
-    assert waits[0] == (4, False, install.COMMIT_TIMEOUT_MS)
+    assert waits[0] == (4 if legacy else 3, False, install.COMMIT_TIMEOUT_MS)
     if case != "helper-timeout":
-        assert waits[1] == (2, True, 120_000)
+        assert waits[1] == (2 if legacy else 1, True, 120_000)
     if case in ("success", "setup-error"):
         run.assert_called_once_with(setup, app, offer.version, launch=False)
     else:

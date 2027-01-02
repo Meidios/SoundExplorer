@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QDir, QEvent, QObject, QPoint, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainterPath, QPalette, QRegion
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QSlider, QTabBar
+from PySide6.QtWidgets import QAbstractButton, QApplication, QComboBox, QSlider, QTabBar, QToolTip
 
 from soundexplorer_services.preferences import DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE
 
@@ -354,11 +354,12 @@ def apply_window_theme(w, settings):
         (QPalette.Highlight, selection),
         (QPalette.HighlightedText, c.ink),
         (QPalette.PlaceholderText, c.muted),
-        (QPalette.ToolTipBase, c.field),
+        (QPalette.ToolTipBase, c.surface),
         (QPalette.ToolTipText, c.ink),
     ):
         palette.setColor(role, QColor(value))
     QApplication.setPalette(palette)
+    QToolTip.setPalette(palette)
     w.setPalette(palette)
     w.setStyleSheet(stylesheet(family, size))
     return size
@@ -592,7 +593,7 @@ def stylesheet(family, size):
     #digits,#volumeReadout {{color:{c.muted};font-size:{small}px;}}
     QLabel#volumeReadout {{background:{c.field};color:{c.ink};border:1px solid {c.control};border-radius:6px;}}
     QWidget[audioReadout="true"] {{font-family:'{DEFAULT_FONT_FAMILY}',{fallbacks},sans-serif;}}
-    QToolTip {{font-size:{small}px;}}
+    QToolTip {{font-size:{small}px;color:{c.ink};background-color:{c.surface};}}
     #warning {{color:{c.warning};}}
     QMenu,QToolTip {{padding:4px;border:1px solid {c.control};border-radius:8px;}}
     QMenu::item {{padding:6px 24px 6px {MENU_TEXT_INSET}px;border-radius:4px;}}

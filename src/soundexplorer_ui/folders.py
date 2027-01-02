@@ -1,46 +1,23 @@
 """Library folder hierarchy derived from the index, without reading the media drive."""
 
 import os
-from collections import Counter, defaultdict
+from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTreeWidget, QTreeWidgetItem
 
+from soundexplorer_services.search_results import FolderIndex, folder_key
+
 from . import motion, theme
 from .i18n import tr
 from .icons import icon, renderer
 
 
-def _folder_hierarchy(counts, roots):
-    imports = dict.fromkeys(Path(os.path.normpath(root)) for root in roots)
-    totals = Counter()
-    children = defaultdict(list)
-    loose = []
-    for directory, count in counts.items():
-        folder = Path(os.path.normpath(directory))
-        # Start at the outermost import. A nested import also shows its own
-        # subtree at the top level, but each file contributes only once per path.
-        parent = None
-        for path in reversed((folder, *folder.parents)):
-            if parent is None:
-                if path not in imports:
-                    continue
-            elif path not in totals:
-                children[parent].append(path)
-            totals[path] += count
-            parent = path
-        if parent is None:
-            # Individually dropped sounds have no registered folder above them.
-            if folder not in totals:
-                loose.append((folder, False))
-            totals[folder] += count
-    top = [(root, True) for root in imports if root in totals] + loose
-    return top, children, totals
-
-
 class FolderTree(QTreeWidget):
+    _batch_size = 384
+
     def __init__(self):
         super().__init__()
         self.setObjectName("fTree")
@@ -51,8 +28,17 @@ class FolderTree(QTreeWidget):
         self.header().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self._library = None
+        self._initial_library = None
         self._branches = {}
-        self._expanded = {}
+        self._states = {}
+        self._index = None
+        self._pending = deque()
+        self._target = None
+        self._batch = QTimer(self)
+        self._batch.setInterval(1)
+        self._batch.timeout.connect(self._fill_batch)
+        self.itemExpanded.connect(self._expand)
+        self.itemCollapsed.connect(lambda item: self._remember(item, False))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -60,70 +46,123 @@ class FolderTree(QTreeWidget):
         self.header().setMinimumSectionSize(self.viewport().width())
 
     def begin_refresh(self, library):
-        if self._library != library:
-            self._library = library
-            self._expanded.clear()
-        elif self._branches:
-            self._expanded = {
-                (root, path): item.isExpanded()
-                for root, items in self._branches.items()
-                for path, item in items.items() if item.childCount()
-            }
+        if self._initial_library is None:
+            self._initial_library = library
+        self._library = library
+        self._batch.stop()
+        self._pending.clear()
+        self._target = None
+        self._index = None
         self._branches.clear()
         self.clear()
 
     def populate(self, counts, roots, selected):
-        top, children, totals = _folder_hierarchy(counts, roots)
-        total = sum(counts.values())
-        closed_icon, open_icon = icon("folder"), icon("folder_open")
-
-        def add_folder(root, path, parent, expand, folder_icon=closed_icon):
-            item = QTreeWidgetItem(parent, [f"{path.name or path} ({totals[path]:,})"])
-            item.setIcon(0, folder_icon)
-            item.setData(0, Qt.UserRole, str(path))
-            item.setToolTip(0, str(path))
-            self._branches[root][path] = item
-            if path in children:
-                # Open the initial chain to the first choice, keeping every level visible.
-                expanded = self._expanded.get((root, path), expand)
-                for child in sorted(children[path]):
-                    add_folder(root, child, item, expanded and len(children[path]) == 1)
-                item.setExpanded(expanded)
-
         with QSignalBlocker(self):
             self.setAnimated(False)
-            self._branches.clear()
-            self.clear()
-            all_files = QTreeWidgetItem(self, [tr("All Files ({0:,})", total)])
-            all_files.setIcon(0, closed_icon)
+            self.begin_refresh(self._library)
+            index = counts if isinstance(counts, FolderIndex) else FolderIndex.build(counts, roots)
+            self._index = index
+            self._closed_icon, self._open_icon = icon("folder"), icon("folder_open")
+            all_files = QTreeWidgetItem(self, [tr("All Files ({0:,})", index.total)])
+            all_files.setIcon(0, self._closed_icon)
             all_files.setData(0, Qt.UserRole, "")
-            for root, imported in top:
-                self._branches[root] = {}
-                add_folder(root, root, self, True, open_icon if imported else closed_icon)
+            self._eager = len(index.paths) <= self._batch_size
+            expand_root = self._library == self._initial_library and self._eager and len(roots) == 1
+            self._pending.append((None, self, iter(index.roots), expand_root))
+            self._fill_batch()
             if selected:
                 self.reveal(selected)
             self.sync_motion()
-        return total
+        return index.total
+
+    def _remember(self, item, expanded):
+        key = item.data(0, Qt.UserRole + 1)
+        if key:
+            self._states.setdefault(self._library, {})[tuple(key)] = expanded
+
+    def _expand(self, item):
+        self._remember(item, True)
+        if not item.childCount() and item.data(0, Qt.UserRole + 1):
+            root, node = item.data(0, Qt.UserRole + 1)
+            self._queue_children(root, node, item, False)
+            self._fill_batch()
+
+    def _queue_children(self, root, node, item, expand):
+        children = self._index.children.get(node, ())
+        if children:
+            self._pending.appendleft((root, item, iter(children), expand and len(children) == 1))
+
+    def _fill_batch(self):
+        states = self._states.get(self._library, {})
+        with QSignalBlocker(self):
+            remaining = self._batch_size
+            while self._pending and remaining:
+                branch, parent, iterator, expand = self._pending[0]
+                entry = next(iterator, None)
+                if entry is None:
+                    self._pending.popleft()
+                    continue
+                remaining -= 1
+                if branch is None:
+                    node, imported = entry
+                    root = node
+                    self._branches[root] = {}
+                else:
+                    root, node, imported = branch, entry, False
+                path = self._index.paths[node]
+                label = os.path.basename(path) or path
+                item = QTreeWidgetItem(parent, [f"{label} ({self._index.totals[node]:,})"])
+                item.setIcon(0, self._open_icon if imported else self._closed_icon)
+                item.setData(0, Qt.UserRole, path)
+                item.setData(0, Qt.UserRole + 1, (root, node))
+                item.setToolTip(0, path)
+                self._branches[root][node] = item
+                if node in self._index.children:
+                    if self._index.direct[node]:
+                        item.setToolTip(0, path + "\n" + tr(
+                            "{0:,} files here · Right-click to show this folder only", self._index.direct[node]
+                        ))
+                    item.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+                    expanded = states.get((root, node), expand)
+                    if expanded or self._eager:
+                        self._queue_children(root, node, item, expanded)
+                    item.setExpanded(expanded)
+        if self._pending:
+            self._batch.start()
+        else:
+            self._batch.stop()
+        if self._target:
+            directory, nearest = self._target
+            self._target = None
+            self.reveal(directory, nearest=nearest)
 
     def reveal(self, directory, *, nearest=False):
         folder = Path(os.path.normpath(directory))
-        # Prefer the closest separately imported root over another copy of its subtree.
-        for root in (folder, *folder.parents):
+        chain = [folder_key(path) for path in (folder, *folder.parents)]
+        for depth, root in enumerate(chain):
             if root not in self._branches:
                 continue
             items = self._branches[root]
-            item = items.get(folder)
-            if item is None and nearest:
-                item = next(items[path] for path in folder.parents if path in items)
-            if item is not None:
-                parent = item.parent()
-                while parent is not None:
-                    parent.setExpanded(True)
-                    parent = parent.parent()
-                self.setCurrentItem(item)
-                self.scrollToItem(item)
-                QTimer.singleShot(0, self, self._align_selection)
+            item = items[root]
+            for node in reversed(chain[:depth]):
+                if node not in self._index.paths:
+                    if nearest:
+                        break
+                    return
+                with QSignalBlocker(self):
+                    item.setExpanded(True)
+                    self._expand(item)
+                if node not in items:
+                    if self._pending:
+                        self._target = directory, nearest
+                    return
+                item = items[node]
+            self.setCurrentItem(item)
+            self.scrollToItem(item)
+            QTimer.singleShot(0, self, self._align_selection)
             return
+        if self._pending:
+            self._target = directory, nearest
 
     def _align_selection(self):
         # Qt scrolls to the column. After it resizes, a deep label can still be off screen.

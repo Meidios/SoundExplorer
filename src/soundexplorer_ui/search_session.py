@@ -45,7 +45,12 @@ class SearchSession(QObject):
         self.controller.changed.connect(self.merge_changes)
         self.controller.failed.connect(self.failed)
         window.tbl.model().thumbnailRequested.connect(self.controller.request_thumbnails)
+        window.tbl.model().selectAllDeferred.connect(self._defer_select_all)
         self.controller.thumbnails.connect(self.thumbnails_ready)
+
+    def _defer_select_all(self):
+        self.pending_selection = None
+        self.parent().statusBar().showMessage(tr("Selecting all when search finishes…"), 3000)
 
     def _suggest(self, prefix, token):
         window = self.parent()
@@ -213,7 +218,7 @@ class SearchSession(QObject):
                 rows, sources, _ = tab.candidates
                 window.tbl.set_rows(rows, selection, sources=sources)
                 self.show_count()
-                count = len(window.tbl.get_selected_paths())
+                count = window.tbl.selection_count()
                 if count == 1:
                     window._request_preview(False, 0)
                 else:
@@ -243,6 +248,8 @@ class SearchSession(QObject):
         if self._keep_thumbnails:
             self._history_request = None
         elif selection is not None or self._scope != scope:
+            if not same_source and selection is None and window.tbl.selection_count() == len(window.tbl.model().rows) > 1:
+                selection = TableSelection()
             self.pending_selection = selection or self.pending_selection or window.tbl.snapshot()
             window.tbl.set_rows([], TableSelection())
             same_file = self.pending_selection.paths == (window._loaded_fp,) and window.player.ok
@@ -306,6 +313,7 @@ class SearchSession(QObject):
         if self.pending_selection == TableSelection():
             self.pending_selection = None
         self._first_page_generation = generation
+        window.tbl.model().partial = True
 
     def ready(self, generation, result):
         window = self.parent()
@@ -331,7 +339,11 @@ class SearchSession(QObject):
         window.tbl.model().source_names = dict(zip(window.dbmgr.library_paths(), window.dbmgr.list_libs())) if len(self._scope[0]) > 1 else {}
 
         if self._first_page_generation == generation and selection is None:
+            select_all = window.tbl.model().select_all_pending
             window.tbl.model().complete_page(result)
+            if select_all:
+                window.tbl.selectAll()
+                window.statusBar().clearMessage()
             window.space.schedule_refresh()
         else:
             window.tbl.set_rows(
@@ -341,13 +353,15 @@ class SearchSession(QObject):
         self._first_page_generation = None
         window.takes.set_filter(result.take_filter)
         self.controller.refresh_clips()
-        paths = window.tbl.get_selected_paths()
-        if len(paths) != 1:
-            window._reset_details(len(paths))
-        elif not window._preview.pending and (not window.wav.isEnabled() or window.infoPanel.path != os.path.normpath(paths[0])):
+        count = window.tbl.selection_count()
+        if count != 1:
+            window._reset_details(count)
+        elif not window._preview.pending and (
+            not window.wav.isEnabled() or window.infoPanel.path != os.path.normpath(window.tbl.get_selected_paths()[0])
+        ):
             window._request_preview(False, 0, restoring=True)
         self.show_count()
-        if selection and selection.reveal and not paths:
+        if selection and selection.reveal and not count:
             window.statusBar().showMessage(tr("The sound is no longer in this library."), 6000)
         if result.skipped_takes:
             window.statusBar().showMessage(tr("Take search skipped {0:,} unreadable or changed files.", result.skipped_takes), 8000)
@@ -381,6 +395,7 @@ class SearchSession(QObject):
             return
         self.ucs_wait.stop()
         self.awaiting_results = False
+        window.tbl.model().select_all_pending = window.tbl.model().partial = False
         if not window.tbl.model().rows:
             window.space.clear()
         elif window.space.isVisible():

@@ -399,7 +399,7 @@ class LibraryWork(QObject):
             return
         self._gpu_idle.stop()
         self.recover()
-        if self.scanning(window.db.path):
+        if window.db.path in self._paused_libraries or self.scanning(window.db.path):
             self.start_analysis()
             return
         self.recovery_token += 1
@@ -429,7 +429,6 @@ class LibraryWork(QObject):
         window._search.cancel_watch()
         self._discard_batches()
         self.recover()
-        self._paused_libraries.discard(window.db.path)
         self._enqueue_pending_libraries(preferred=window.db.path)
         self._sync_task()
         if self._active and (window.db.path in self._analysis_queue or window.db.path in self._scan_queue):
@@ -494,14 +493,19 @@ class LibraryWork(QObject):
             self._dispatch()
         probe.deleteLater()
 
-    def _preempt(self, job):
+    def _preempt(self, job, *, drain=False):
         if job._stop:
             return
         path = job.db_path
         if path not in self._scan_queue:
+            if drain and job.draining:
+                return
             self._queue_analysis_path(path, front=True)
-        job.preserve_complete = True
-        job.cancel()
+        if drain:
+            job.draining = True
+        else:
+            job.preserve_complete = True
+            job.cancel()
         self.parent().task.finish(job)
 
     def _dispatch(self):
@@ -552,7 +556,7 @@ class LibraryWork(QObject):
                         blocked = [j for j in reversed(self._active.values()) if isinstance(j, AnalysisCoordinator)][:1]
                     for job in blocked:
                         if isinstance(job, AnalysisCoordinator):
-                            self._preempt(job)
+                            self._preempt(job, drain=True)
                     if blocked:
                         if not disks:
                             return
@@ -739,7 +743,7 @@ class LibraryWork(QObject):
 
     def _on_analysis_progress(self, done, total):
         coordinator = self.sender()
-        if not self._live(coordinator):
+        if not self._live(coordinator) or coordinator.draining:
             return
         label = tr("Background analysis {0}/{1}", done, total)
         self._set_analysis_state(
@@ -758,6 +762,7 @@ class LibraryWork(QObject):
         if (
             not window._closing
             and self._live(coordinator)
+            and not coordinator.draining
             and coordinator.db_path == window.db.path
             and not coordinator._stop
             and coordinator.db_path not in self._scan_queue
@@ -791,6 +796,7 @@ class LibraryWork(QObject):
         window.task.finish(job)
         self._release(job)
         if job._manual_stop:
+            self._remove_queued_path(path)
             self._paused_libraries.add(path)
             if isinstance(job, AnalysisCoordinator) and path == window.db.path:
                 window.feedback.showMessage(tr("Background analysis stopped"))

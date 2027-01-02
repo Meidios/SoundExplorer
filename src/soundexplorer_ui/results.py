@@ -175,6 +175,7 @@ LEFT_ALIGNMENT = Qt.AlignLeft | Qt.AlignVCenter
 
 class FileTableModel(QAbstractTableModel):
     thumbnailRequested = Signal(object)
+    selectAllDeferred = Signal()
 
     PAGE_SIZE = SEARCH_PAGE_SIZE
 
@@ -186,6 +187,9 @@ class FileTableModel(QAbstractTableModel):
         self.playing_path = ""
         self.rows = []
         self.visible = 0
+        self.partial = False
+        self.select_all_pending = False
+        self.context_press = False
         self._waveform_cache = OrderedDict()
         self._by_path = {}
         self._shared_paths = {}
@@ -272,6 +276,7 @@ class FileTableModel(QAbstractTableModel):
                 )
             self._release_timer.start(0)
         self.beginResetModel()
+        self.partial = self.select_all_pending = False
         self.cancel_thumbnails()
         self._set_sources(sources)
         self.rows = rows if positions is not None else list(rows)
@@ -287,6 +292,7 @@ class FileTableModel(QAbstractTableModel):
     def complete_page(self, result):
         # The prefix is unchanged. Keep selection, persistent indices and loaded thumbnails.
         self.rows = result.rows
+        self.partial = False
         self._install_positions(result.positions)
         self._set_sources(result.sources)
         self.expose(self.visible + self.PAGE_SIZE)
@@ -645,7 +651,16 @@ class PathTable(QTableView):
         self.cancel_file_drag()
 
     def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            model = self.model()
+            model.context_press = True
+            try:
+                super().mousePressEvent(e)
+            finally:
+                model.context_press = False
+            return
         if e.button() == Qt.LeftButton:
+            self.model().select_all_pending = False
             self.cancel_file_drag()
             self._origin = e.position().toPoint()
             pressed = self.indexAt(e.position().toPoint())
@@ -655,15 +670,17 @@ class PathTable(QTableView):
                 self._origin = None
                 e.accept()
                 return
-            selected = self.get_selected_paths()
-            selected_rows = {index.row() for index in self.selectionModel().selectedRows()}
             self._drag_paths_snapshot = (
-                selected if len(selected) > 1 and pressed.isValid() and pressed.row() in selected_rows else []
+                self.get_selected_paths()
+                if self.selection_count() > 1 and pressed.isValid() and self.selectionModel().isSelected(pressed) else []
             )
             self.creation_keys = self.get_selected_keys() if 2 <= len(self._drag_paths_snapshot) <= 8 else []
         super().mousePressEvent(e)
 
     def mouseDoubleClickEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            e.accept()
+            return
         if e.button() == Qt.LeftButton and self.indexAt(e.position().toPoint()).column() == COL_MARK:
             e.accept()
             return
@@ -821,22 +838,38 @@ class PathTable(QTableView):
         else:
             e.ignore()
 
+    def selectAll(self):
+        model = self.model()
+        if model.partial:
+            self.clearSelection()
+            model.select_all_pending = True
+            model.selectAllDeferred.emit()
+            return
+        model.expose(len(model.rows))
+        super().selectAll()
+
     def selection_count(self):
         # Rows are selected as full ranges. Avoid expanding a select-all into model indexes.
         return sum(r.height() for r in self.selectionModel().selection() if r.left() == 0)
 
+    def _selected_rows(self):
+        rows = self.model().rows
+        ranges = sorted((span.top(), span.bottom()) for span in self.selectionModel().selection() if span.left() == 0)
+        for start, end in ranges:
+            for position in range(start, end + 1):
+                yield rows[position]
+
     def get_selected_paths(self):
-        return [
-            idx.data(Qt.UserRole)
-            for idx in sorted(self.selectionModel().selectedRows(COL_FILENAME), key=lambda i: i.row())
-        ]
+        rows = self.model().rows
+        if isinstance(rows, CompactRows) and self.selection_count() == len(rows):
+            return rows.paths()
+        return [row["path"] for row in self._selected_rows()]
 
     def get_selected_keys(self):
         model = self.model()
-        return [
-            model.row_key(model.rows[index.row()])
-            for index in sorted(self.selectionModel().selectedRows(COL_FILENAME), key=lambda i: i.row())
-        ]
+        if isinstance(model.rows, CompactRows) and self.selection_count() == len(model.rows) == len(model._by_path):
+            return sorted(model._by_path, key=model._by_path.__getitem__)
+        return [model.row_key(row) for row in self._selected_rows()]
 
 
 class FileTable(PathTable):
@@ -852,7 +885,9 @@ class FileTable(PathTable):
         self.setModel(self._file_model)
         self.verticalScrollBar().valueChanged.connect(self._trim_thumbnail_requests)
         self._arrow_pending = False
-        self.selectionModel().selectionChanged.connect(lambda *_: self.itemSelectionChanged.emit())
+        self._context_row = None
+        self.selectionModel().selectionChanged.connect(self._selection_changed)
+        self.model().modelReset.connect(self._clear_context_row)
         self.selectionModel().currentRowChanged.connect(self._refresh_current_rows)
         self.clicked.connect(lambda index: self.cellClicked.emit(index.row(), index.column()))
         self.frozen = None
@@ -869,6 +904,20 @@ class FileTable(PathTable):
         self._layout_timer = QTimer(self)
         self._layout_timer.setSingleShot(True)
         self._layout_timer.timeout.connect(self._fit_columns)
+
+    def _clear_context_row(self):
+        self._context_row = None
+
+    def _selection_changed(self):
+        self.model().select_all_pending = False
+        self._context_row = self.currentRow() if self.model().context_press else None
+        self.itemSelectionChanged.emit()
+
+    def _activate_context_row(self, index):
+        if self._context_row == index.row() and index.column() != COL_MARK:
+            self._clear_context_row()
+            if index.column() != COL_WAVEFORM and self.selection_count() == 1:
+                self.itemSelectionChanged.emit()
 
     def mousePressEvent(self, event):
         index = self.indexAt(event.position().toPoint())
@@ -940,6 +989,7 @@ class FileTable(PathTable):
         for col in range(self.columnCount()):
             frozen.setColumnHidden(col, col != COL_FILENAME)
         for view in (self, frozen):
+            view.clicked.connect(self._activate_context_row)
             self.model().modelAboutToBeReset.connect(view._reset_file_drag)
             self.selectionModel().selectionChanged.connect(view.cancel_file_drag)
             view.setItemDelegate(ResultDelegate(self, view))
@@ -1165,11 +1215,8 @@ class FileTable(PathTable):
             row = self._file_model.rows[current_index.row()]
             current = row["path"]
             current_key = self._file_model.row_key(row)
-        selected_rows = sorted(self.selectionModel().selectedRows(COL_FILENAME), key=lambda i: i.row())
-        selected = tuple(
-            self._file_model.rows[index.row()]["path"] for index in selected_rows
-        )
-        keys = tuple(self._file_model.row_key(self._file_model.rows[index.row()]) for index in selected_rows)
+        selected = tuple(self.get_selected_paths())
+        keys = tuple(self.get_selected_keys())
         return TableSelection(selected, current, self.verticalScrollBar().value(), keys, current_key)
 
     def set_rows(self, rows, selection=None, *, positions=None, sources=None, keep_thumbnails=False):
@@ -1188,8 +1235,11 @@ class FileTable(PathTable):
     def restore_selection(self, state):
         model = self._file_model
         with QSignalBlocker(self):
-            selected_keys = state.keys or state.paths
-            matches = sorted({pos for key in selected_keys if (pos := model.position(key)) is not None})
+            if state.keys and len(state.keys) > model.PAGE_SIZE and not model._shared_paths:
+                matches = sorted({model._by_path[key] for key in state.keys if key in model._by_path})
+            else:
+                selected_keys = state.keys or state.paths
+                matches = sorted({pos for key in selected_keys if (pos := model.position(key)) is not None})
             current = model.position(state.current_key) if state.current_key else None
             if current is None:
                 current = model.position(state.current)
@@ -1198,8 +1248,11 @@ class FileTable(PathTable):
             )
             sm = self.selectionModel()
             selection = QItemSelection()
-            for row in matches:
-                selection.select(model.index(row, 0), model.index(row, model.columnCount() - 1))
+            start = 0
+            for offset, row in enumerate(matches):
+                if offset + 1 == len(matches) or matches[offset + 1] != row + 1:
+                    selection.select(model.index(matches[start], 0), model.index(row, model.columnCount() - 1))
+                    start = offset + 1
             sm.select(selection, QItemSelectionModel.ClearAndSelect)
             if current is not None or matches:
                 sm.setCurrentIndex(
@@ -1234,6 +1287,7 @@ class FileTable(PathTable):
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
+            self.model().select_all_pending = False
             for view in (self, self.frozen):
                 if view and view.pending_drag_paths():
                     view.cancel_file_drag()

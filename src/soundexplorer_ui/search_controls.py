@@ -36,6 +36,8 @@ from .studio_controls import DragDoubleSpinBox, DragSpinBox
 
 def describe_filters(filters, marked=False):
     parts = []
+    if filters.folder_only:
+        parts.append(tr("This folder only"))
     if marked:
         parts.append(tr("Marked"))
     if filters.category:
@@ -451,6 +453,7 @@ class FilterDialog(QDialog):
         )
         return AudioFilters(
             **fields,
+            folder_only=self.loaded_filters.folder_only,
             ucs_codes=self.loaded_filters.ucs_codes if keep_codes else (),
             min_seconds=self.lower.value(),
             max_seconds=self.upper.value(),

@@ -187,6 +187,32 @@ class ResultDelegate(QStyledItemDelegate):
         self._signal = theme.signal
         table.model().modelReset.connect(self._layouts.clear)
 
+    def _filename_label(self, text, metrics, width):
+        pattern = self.table.match_pattern
+        if not pattern:
+            return elide_filename(text, metrics, width)
+        if metrics.horizontalAdvance(text) <= width:
+            return text
+        matches = list(pattern.finditer(text))
+        if not matches:
+            return elide_filename(text, metrics, width)
+
+        def keeps_matches(label):
+            return all(match[0] in label for match in matches)
+
+        def elide(label):
+            middle = metrics.elidedText(label, Qt.ElideMiddle, width)
+            return middle if keeps_matches(middle) else metrics.elidedText(label, Qt.ElideRight, width)
+
+        first = matches[0]
+        if not first.start():
+            return elide(text)
+        if metrics.horizontalAdvance(text[:first.end()] + "…") <= width * .6:
+            with_prefix = elide(text)
+            if keeps_matches(with_prefix):
+                return with_prefix
+        return elide("…" + text[first.start():])
+
     def _matched_label(self, painter, rect, text, font, inverted=False, *, metadata=False):
         pattern = self.table.match_pattern
         if not (self.table.highlight_text or self.table.highlight_background):
@@ -194,6 +220,9 @@ class ResultDelegate(QStyledItemDelegate):
         if not pattern or not pattern.search(text):
             return False
         layout = QTextLayout(text, font, self.table)
+        options = layout.textOption()
+        options.setWrapMode(QTextOption.NoWrap)
+        layout.setTextOption(options)
         spans = []
         for match in pattern.finditer(text):
             span = QTextLayout.FormatRange()
@@ -319,20 +348,7 @@ class ResultDelegate(QStyledItemDelegate):
             if inverted:
                 font.setWeight(QFont.DemiBold)
             painter.setFont(font)
-            metrics = painter.fontMetrics()
-            width = max(0, rect.width())
-            pattern = self.table.match_pattern
-            match = pattern.search(text) if pattern else None
-            if match and metrics.horizontalAdvance(text) > width:
-                # Prioritize the matched name over a long UCS prefix and microphone suffix.
-                start = match.start() if metrics.horizontalAdvance(text[:match.end()] + "…") > width * .6 else 0
-                label = ("…" if start else "") + text[start:]
-                text = metrics.elidedText(label, Qt.ElideMiddle, width)
-                # Prefer the take suffix when it fits alongside the terms being typed.
-                if not all(m[0] in text for m in pattern.finditer(label)):
-                    text = metrics.elidedText(label, Qt.ElideRight, width)
-            else:
-                text = elide_filename(text, metrics, width)
+            text = self._filename_label(text, painter.fontMetrics(), max(0, rect.width()))
             if not self._matched_label(painter, rect, text, font, inverted):
                 painter.drawText(rect, LEFT_ALIGNMENT, text)
         elif self.table.match_pattern and column not in RIGHT_ALIGNED and self.table.match_pattern.search(text):
@@ -399,11 +415,16 @@ class WaveformDelegate(QStyledItemDelegate):
         if not len(positive):
             return []
         w = width - 4
-        target = max(1, min(len(positive), w))
+        target = max(1, min(8192, w))
         if len(positive) > target:
             edges = np.linspace(0, len(positive), target + 1, dtype=np.int64)
             positive = np.maximum.reduceat(positive, edges[:-1])
             negative = np.minimum.reduceat(negative, edges[:-1])
+        elif len(positive) < target:
+            anchors = np.rint(np.linspace(0, target - 1, len(positive)))
+            pixels = np.arange(target)
+            positive = np.interp(pixels, anchors, positive)
+            negative = np.interp(pixels, anchors, negative)
         step = w / len(positive)
         mx = max(float(np.max(np.abs(positive))), float(np.max(np.abs(negative))), 1e-9)
         lines = []

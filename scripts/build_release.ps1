@@ -1,4 +1,4 @@
-param([string]$Version = "3.6.21", [switch]$SkipInstaller, [switch]$Isolated, [switch]$VerifyOnly)
+param([string]$Version = "3.6.22", [switch]$SkipInstaller, [switch]$Isolated, [switch]$VerifyOnly)
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -49,6 +49,7 @@ if ($GitExitCode -eq 0 -and $CandidateCommit) {
     }
 }
 $VersionFile = Join-Path $BuildDir "windows_version_info.txt"
+$UpdateVersionFile = Join-Path $BuildDir "update_windows_version_info.txt"
 $McpVersionFile = Join-Path $BuildDir "mcp_windows_version_info.txt"
 function Write-SoundExplorerVersionFile([string]$BinaryName, [string]$Destination) {
 @"
@@ -59,6 +60,7 @@ VSVersionInfo(
 "@ | Set-Content -LiteralPath $Destination -Encoding UTF8
 }
 Write-SoundExplorerVersionFile 'SoundExplorer' $VersionFile
+Write-SoundExplorerVersionFile 'SoundExplorer.Update' $UpdateVersionFile
 Write-SoundExplorerVersionFile 'SoundExplorer.MCP' $McpVersionFile
 
 Push-Location $ProjectRoot
@@ -68,8 +70,10 @@ try {
     & $Python -B -m pytest -p no:cacheprovider
     if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
     $PreviousVersionFile = $env:SOUNDEXPLORER_VERSION_FILE
+    $PreviousUpdateVersionFile = $env:SOUNDEXPLORER_UPDATE_VERSION_FILE
     $PreviousPyInstallerConfig = $env:PYINSTALLER_CONFIG_DIR
     $env:SOUNDEXPLORER_VERSION_FILE = $VersionFile
+    $env:SOUNDEXPLORER_UPDATE_VERSION_FILE = $UpdateVersionFile
     if ($Isolated) { $env:PYINSTALLER_CONFIG_DIR = Join-Path $OutputRoot "pyinstaller" }
     $OriginalPath = $env:Path
     try {
@@ -83,8 +87,12 @@ try {
             (Join-Path $env:WINDIR "System32\Wbem")
         ) -join [System.IO.Path]::PathSeparator
         $CleanArgs = if ($Isolated) { @() } else { @("--clean") }
-        & $Python -B -m PyInstaller --noconfirm @CleanArgs --distpath $DistDir --workpath $BuildDir "SoundExplorer.spec"
+        $GuiBuild = Join-Path $BuildDir "gui"
+        & $Python -B -m PyInstaller --noconfirm @CleanArgs --distpath $GuiBuild --workpath $BuildDir "SoundExplorer.spec"
         if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
+        $GuiBundle = Join-Path $GuiBuild "SoundExplorer"
+        Copy-Item -LiteralPath (Join-Path $GuiBundle "SoundExplorer.exe") -Destination $DistDir
+        Copy-Item -LiteralPath (Join-Path $GuiBundle "_internal") -Destination $DistDir -Recurse
         & $Python -B -m PyInstaller --noconfirm @CleanArgs --distpath $DistDir --workpath $BuildDir --specpath $BuildDir --paths (Join-Path $ProjectRoot "src") --onefile --console --noupx --name "SoundExplorer.MCP" --version-file $McpVersionFile --exclude-module PySide6 --exclude-module numpy --exclude-module sounddevice --exclude-module soundfile --exclude-module pytest --exclude-module lupa --copy-metadata mcp --icon (Join-Path $ProjectRoot "icon.ico") (Join-Path $ProjectRoot "mcp_stdio.py")
         if ($LASTEXITCODE -ne 0) { throw "MCP server build failed." }
         $BridgeDir = Join-Path $DistDir "integrations\reaper"
@@ -93,15 +101,18 @@ try {
     } finally {
         $env:Path = $OriginalPath
         $env:SOUNDEXPLORER_VERSION_FILE = $PreviousVersionFile
+        $env:SOUNDEXPLORER_UPDATE_VERSION_FILE = $PreviousUpdateVersionFile
         $env:PYINSTALLER_CONFIG_DIR = $PreviousPyInstallerConfig
     }
 } finally { Pop-Location }
 
-$AnalysisToc = Join-Path $BuildDir "SoundExplorer\Analysis-00.toc"
-if (-not (Test-Path -LiteralPath $AnalysisToc)) { throw "PyInstaller analysis manifest is missing." }
-$AnalysisText = Get-Content -LiteralPath $AnalysisToc -Raw
-if ($AnalysisText -match '(?i)\\.cache\\codex-runtimes|[\\/]poppler[\\/].*icu(?:dt|in|uc)\d*\.dll') {
-    throw "Release dependency analysis contains a DLL from the developer toolchain."
+$Analyses = @(Get-ChildItem -LiteralPath (Join-Path $BuildDir "SoundExplorer") -Filter "Analysis-*.toc" -File)
+if ($Analyses.Count -lt 2) { throw "PyInstaller analysis manifest is missing." }
+foreach ($Analysis in $Analyses) {
+    $AnalysisText = Get-Content -LiteralPath $Analysis.FullName -Raw
+    if ($AnalysisText -match '(?i)\\.cache\\codex-runtimes|[\\/]poppler[\\/].*icu(?:dt|in|uc)\d*\.dll') {
+        throw "Release dependency analysis contains a DLL from the developer toolchain."
+    }
 }
 
 $Exe = Join-Path $DistDir "SoundExplorer.exe"
@@ -122,6 +133,11 @@ function Assert-SoundExplorerVersion([string]$File, [string]$ExpectedVersion) {
     }
 }
 Assert-SoundExplorerVersion $Exe $Version
+$UpdateExe = Join-Path $DistDir "_internal\SoundExplorer.Update.exe"
+Assert-SoundExplorerVersion $UpdateExe $Version
+if ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($UpdateExe).OriginalFilename -ne 'SoundExplorer.Update.exe') {
+    throw "Frozen update helper filename does not match."
+}
 $McpExe = Join-Path $DistDir "SoundExplorer.MCP.exe"
 Assert-SoundExplorerVersion $McpExe $Version
 if ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($McpExe).OriginalFilename -ne 'SoundExplorer.MCP.exe') {
@@ -264,10 +280,16 @@ try {
 }
 
 Copy-Item -LiteralPath $Exe -Destination (Join-Path $StageDir "SoundExplorer.exe")
+Copy-Item -LiteralPath (Join-Path $DistDir "_internal") -Destination $StageDir -Recurse
 Copy-Item -LiteralPath (Join-Path $DistDir "SoundExplorer.MCP.exe") -Destination $StageDir
 Copy-Item -LiteralPath (Join-Path $BridgeDir "SoundExplorer_Bridge.lua") -Destination $StageDir
+$RuntimeDir = Join-Path $StageDir "_internal"
+& $Python -B (Join-Path $PSScriptRoot "check_frozen.py") (Join-Path $StageDir "SoundExplorer.exe")
+if ($LASTEXITCODE -ne 0) { throw "Staged application check failed." }
 $Forbidden = Get-ChildItem -LiteralPath $StageDir -Recurse -File | Where-Object {
+    -not $_.FullName.StartsWith($RuntimeDir + '\', [StringComparison]::OrdinalIgnoreCase) -and (
     $_.Extension -in @('.db','.sqlite','.sqlite3','.wav','.flac','.mp3','.aif','.aiff','.json') -or $_.FullName -match '(?i)[\\/](cache|caches|transfer|data|config|logs)[\\/]'
+    )
 }
 if ($Forbidden) { throw "Release staging contains forbidden user data: $($Forbidden.FullName -join ', ')" }
 
@@ -291,6 +313,9 @@ try {
 $SourceZip = "SoundExplorer-$Version-Source.zip"
 if ($VerifyOnly) {
     $Files = @("staging\SoundExplorer.exe", "staging\SoundExplorer.MCP.exe", "staging\SoundExplorer_Bridge.lua")
+    $Files += @(Get-ChildItem -LiteralPath $RuntimeDir -File -Recurse | Sort-Object FullName | ForEach-Object {
+        $_.FullName.Substring($OutputRoot.Length + 1)
+    })
     $Files += @("staging\licenses\LICENSE", "staging\licenses\THIRD_PARTY_NOTICES.md", "staging\licenses\THIRD_PARTY_LICENSES.txt", "staging\licenses\SOURCE.txt", "release\$SourceZip")
     if (-not $SkipInstaller) { $Files += "release\SoundExplorer-$Version-Setup.exe" }
     $Checksums = foreach ($Relative in $Files) {

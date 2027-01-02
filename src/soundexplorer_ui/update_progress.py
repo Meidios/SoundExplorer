@@ -18,8 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import theme
-from .i18n import tr
+from soundexplorer_ui import theme
+from soundexplorer_ui.i18n import tr
 
 
 def label(text, name=""):
@@ -131,3 +131,9 @@ def run_helper(args):
     window = InstallWindow(settings)
     threading.Thread(target=window.run, args=(args[:-1],), name="SoundExplorer install").start()
     return app.exec()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] != ["--install-update"]:
+        sys.exit(2)
+    sys.exit(run_helper(sys.argv[2:]))

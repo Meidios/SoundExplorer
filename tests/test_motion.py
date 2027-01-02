@@ -499,6 +499,10 @@ def test_space_button_zoom_sweep_and_palette(window, tmp_path):  # noqa: F811
     QApplication.processEvents()
     view.choose(2, feedback=True)
     until(lambda: view.neighbors)
-    assert not view._footer_height() and view.prior_strip is None
+    assert view._footer_height() == 36 and view.prior_strip is None
+    view.grab()
+    cards = [rect for rect, action, *_ in view.controls if action == "compare"]
+    assert cards and all(rect.top() >= view.area.bottom() for rect in cards)
+    assert all(view.area.contains(rect) for rect, action, *_ in view.controls if action in ("in", "out", "fit"))
     view.clear()
     assert view.prior_strip is view.prior_layer is None

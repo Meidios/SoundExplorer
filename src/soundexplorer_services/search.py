@@ -45,6 +45,7 @@ from .search_results import (
     _STRIDE,
     PAGE_SIZE,
     CompactRows,
+    FolderIndex,
     SearchResult,
     SingleLibrarySources,
     _PagedRecords,
@@ -685,6 +686,7 @@ class SearchController(QObject):
     def __init__(self, parent):
         super().__init__(parent)
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="library-search")
+        self._thumbnail_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="library-thumbnails")
         self._cancel = Event()
         self._clip_cancel = Event()
         self._hints_cancel = Event()
@@ -806,10 +808,11 @@ class SearchController(QObject):
                 queries = LibraryQueries(db)
                 counts = queries.get_dir_counts()
                 roots = queries.get_scan_roots(counts)
+            index = FolderIndex.build(counts, roots, cancel)
         except (OSError, sqlite3.Error):
-            counts, roots = None, []
+            index, roots = None, []
         if not cancel.is_set():
-            self.folders.emit(token, counts, roots)
+            self.folders.emit(token, index, roots)
 
     def request_ucs_counts(self, path, catalog, token):
         self._ucs_cancel.set()
@@ -956,7 +959,7 @@ class SearchController(QObject):
 
     def request_thumbnails(self, batches):
         if not self.closed and not self._cancel.is_set():
-            self._pool.submit(self._load_thumbnails, self.generation, batches, self._cancel)
+            self._thumbnail_pool.submit(self._load_thumbnails, self.generation, batches, self._cancel)
 
     def _load_thumbnails(self, generation, batches, cancel):
         output = {}
@@ -1003,7 +1006,8 @@ class SearchController(QObject):
         self._folders_cancel.set()
         self._ucs_cancel.set()
         self.invalidate()
-        if shutdown is None:
-            self._pool.shutdown(wait=True, cancel_futures=True)
-        else:
-            shutdown.stop_pool(self._pool)
+        for pool in (self._pool, self._thumbnail_pool):
+            if shutdown is None:
+                pool.shutdown(wait=True, cancel_futures=True)
+            else:
+                shutdown.stop_pool(pool)

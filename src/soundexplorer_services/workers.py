@@ -1286,6 +1286,7 @@ class AnalysisCoordinator(QThread):
         self.failures = Counter()
         self._manual_stop = False
         self.preserve_complete = False
+        self.draining = False
         self.parallel_jobs = 1
         self._read_activity = ReadActivity()
         self.foreground = True
@@ -1796,12 +1797,14 @@ class AnalysisCoordinator(QThread):
                    for row in pending.values()):
                 executor.submit(import_module, "scipy.signal")
             while (futures or pending or self._more_rows or finished) and not self._stop:
-                if not pending and self._more_rows:
+                if self.draining and not futures and not finished:
+                    break
+                if not self.draining and not pending and self._more_rows:
                     after_id = self._load_page(db, after_id, last_id)
                     if not self._more_rows:
                         # Other indexers can finish unseen rows between pages.
                         total = completed + len(pending) + len(in_flight)
-                if self._lookups and not self._stop:
+                if self._lookups and not self._stop and not self.draining:
                     self._resolve_priorities(db, after_id, last_id)
                 # Extra CPU slots require closed, bounded buffers. Each
                 # source also enforces its own measured reader limit.
@@ -1841,7 +1844,7 @@ class AnalysisCoordinator(QThread):
                     share = max(1, (cpus // 2) // self.parallel_jobs)
                     limit = min(limit, max(2, share) if self.foreground else min(2, share))
                 batch = {}
-                while pending and not self._stop and len(futures) + len(batch) < limit:
+                while pending and not self._stop and not self.draining and len(futures) + len(batch) < limit:
                     candidate = self._take_job(pending, reading)
                     if candidate is None:
                         break
@@ -1899,7 +1902,8 @@ class AnalysisCoordinator(QThread):
                 if self._stop:
                     break
                 publishing = []
-                if finished and (len(finished) >= 8 or (not futures and not pending) or time.perf_counter() >= flush_at):
+                if finished and (self.draining or len(finished) >= 8 or (not futures and not pending)
+                                 or time.perf_counter() >= flush_at):
                     finished, publishing = [], finished
                 commits = db.update_analysis_batch(
                     (item.job, item.features, item.error, None if item.job in early_waveforms else item.waveform_data)
@@ -1990,6 +1994,8 @@ class AnalysisCoordinator(QThread):
                     clip_pool.close()
         status = ("completed" if not self._stop else "stopped" if self._manual_stop else
                   "shutdown" if self._shutdown_requested else "preempted" if self.preserve_complete else "cancelled")
+        if self.draining and not self._stop and completed < total:
+            status = "yielded"
         device = getattr(self._gpu, "device_name", None)
         logging.getLogger("soundexplorer.analysis").log(
             logging.WARNING if self.failures else logging.INFO, "Analysis metrics %s",

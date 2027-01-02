@@ -1,6 +1,7 @@
 """Check release versions, frozen modules and data boundaries without launching the app."""
 
 import argparse
+import hashlib
 import importlib.metadata
 import re
 import sys
@@ -10,6 +11,24 @@ from pathlib import Path, PureWindowsPath
 from PyInstaller.archive.readers import CArchiveReader
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKER = "SoundExplorer.Update.exe"
+COMMON_FILES = {
+    "base_library.zip",
+    f"python{sys.version_info.major}{sys.version_info.minor}.dll",
+    "icon.ico",
+    "PySide6/plugins/platforms/qwindows.dll",
+    "soundexplorer_ui/fonts/NotoSansSC.ttf",
+    "win32/win32api.pyd",
+}
+REQUIRED_FILES = COMMON_FILES | {
+    WORKER,
+    "sqlite3.dll",
+    "PySide6/plugins/platforms/qoffscreen.dll",
+    "_soundfile_data/libsndfile_x64.dll",
+    "_sounddevice_data/portaudio-binaries/libportaudio64bit.dll",
+    "_sounddevice_data/portaudio-binaries/libportaudio64bit-asio.dll",
+    "soundexplorer_services/ucs_categories.csv",
+}
 RUNTIME_DIRS = {"cache", "caches", "transfer", "data", "config", "logs", "old", "ucs"}
 RUNTIME_SUFFIXES = {
     ".db",
@@ -132,13 +151,15 @@ def check_version(version: str, root: Path = ROOT) -> str:
 def check_entries(entries):
     for entry in entries:
         path = PureWindowsPath(entry.casefold())
+        if path.anchor or ".." in path.parts:
+            raise ValueError(f"Unexpected frozen path: {entry}")
         if path.suffix in RUNTIME_SUFFIXES or ".bak" in path.suffixes or RUNTIME_DIRS.intersection(path.parts[:-1]):
             raise ValueError(f"Unexpected runtime file in frozen app: {entry}")
         if re.fullmatch(r"icu(?:dt|in|uc)\d*\.dll", path.name):
             raise ValueError(f"Unexpected ICU library in frozen app: {entry}")
 
 
-def check_payload(archive):
+def check_files(entries, read):
     # Allow only the two upstream build inventories, byte-for-byte. Keep the
     # general ban on JSON files, including ones under arbitrary dist-info paths.
     dist = importlib.metadata.distribution("cryptography")
@@ -146,27 +167,66 @@ def check_payload(archive):
         f"cryptography-{dist.version}.dist-info/sboms/{name}"
         for name in ("cryptography-rust.cyclonedx.json", "sbom.json")
     }
-    for entry in archive.toc:
+    for entry in entries:
         path = entry.replace("\\", "/")
         if path in inventories:
-            if archive.extract(entry) != dist.locate_file(path).read_bytes():
+            if read(entry) != dist.locate_file(path).read_bytes():
                 raise ValueError(f"Unexpected inventory contents: {entry}")
         else:
             check_entries([entry])
 
 
-def check_archive(filename):
-    archive = CArchiveReader(str(filename))
-    check_payload(archive)
-    files = {PureWindowsPath(name).name.casefold() for name in archive.toc}
-    missing = {"icon.ico", "qwindows.dll", "qoffscreen.dll", "sqlite3.dll"} - files
-    if missing:
-        raise ValueError(f"Missing frozen resources: {sorted(missing)}")
+def check_payload(archive):
+    check_files(archive.toc, archive.extract)
+
+
+def runtime_files(directory):
+    if directory.is_symlink() or directory.is_junction() or not directory.is_dir():
+        raise ValueError(f"Missing or linked runtime directory: {directory}")
+    for item in directory.iterdir():
+        if item.is_symlink() or item.is_junction():
+            raise ValueError(f"Linked runtime component: {item}")
+        if item.is_dir():
+            yield from runtime_files(item)
+        elif item.is_file():
+            yield item
+        else:
+            raise ValueError(f"Invalid runtime component: {item}")
+
+
+def check_modules(archive, required):
     modules = archive.open_embedded_archive("PYZ.pyz").toc
-    missing = REQUIRED_MODULES.difference(modules)
+    missing = required.difference(modules)
     if missing:
         raise ValueError(f"Missing frozen modules: {sorted(missing)}")
-    print(f"Checked {len(archive.toc)} frozen archive entries and {len(REQUIRED_MODULES)} application modules")
+    unwanted = {"mypy", "pytest", "setuptools"}.intersection(modules)
+    if unwanted:
+        raise ValueError(f"Unexpected development modules: {sorted(unwanted)}")
+
+
+def check_archive(filename):
+    runtime = Path(filename).parent / "_internal"
+    files = {item.relative_to(runtime).as_posix(): item for item in runtime_files(runtime)}
+    check_files(files, lambda entry: files[entry].read_bytes())
+    missing = REQUIRED_FILES.difference(files)
+    if missing:
+        raise ValueError(f"Missing frozen resources: {sorted(missing)}")
+    archive = CArchiveReader(str(filename))
+    check_payload(archive)
+    if any(entry[-1] in ("b", "x") for entry in archive.toc.values()):
+        raise ValueError("Expected a directory build, not an embedded runtime")
+    check_modules(archive, REQUIRED_MODULES)
+    with files[WORKER].open("rb") as stream:
+        identity = hashlib.file_digest(stream, "sha256").hexdigest().encode("ascii")
+    if identity not in archive.extract("soundexplorer_worker_identity"):
+        raise ValueError("The update helper does not match the application")
+    worker = CArchiveReader(str(files[WORKER]))
+    check_payload(worker)
+    check_modules(worker, {"soundexplorer_services.update_install", "soundexplorer_services.updates", "cryptography"})
+    missing = (COMMON_FILES | {"update_progress"}).difference(name.replace("\\", "/") for name in worker.toc)
+    if missing:
+        raise ValueError(f"Missing standalone update resources: {sorted(missing)}")
+    print(f"Checked {len(files)} runtime files, {len(REQUIRED_MODULES)} application modules and standalone update helper")
 
 
 if __name__ == "__main__":

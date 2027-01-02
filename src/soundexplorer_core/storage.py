@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .analysis import (
     ANALYSIS_VERSION,
@@ -326,6 +326,41 @@ class CollectionsDB:
             )
         return inserted.rowcount
 
+    def add_indexed_files(
+        self, source: str, folder: str, collection_id: int | None, new_name: str | None,
+        check: Callable[[], None],
+    ) -> tuple[int, int] | None:
+        source_uri = Path(source).absolute().as_uri() + "?mode=ro"
+        target_uri = Path(self.path).absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(source_uri, uri=True)) as library, \
+                closing(sqlite3.connect(target_uri, uri=True)) as target, target:
+            cursor = library.execute(
+                "SELECT path FROM files WHERE is_missing=0 AND path LIKE ? ESCAPE '!'",
+                (_folder_pattern(folder),),
+            ) if folder else library.execute("SELECT path FROM files WHERE is_missing=0")
+            batch = cursor.fetchmany(1024)
+            check()
+            if not batch:
+                return None
+            target.execute("BEGIN IMMEDIATE")
+            if new_name:
+                target.execute("INSERT OR IGNORE INTO collections(name) VALUES(?)", (new_name,))
+                collection_id = target.execute("SELECT id FROM collections WHERE name=?", (new_name,)).fetchone()[0]
+            if collection_id is None or not target.execute(
+                "SELECT 1 FROM collections WHERE id=?", (collection_id,)
+            ).fetchone():
+                raise sqlite3.IntegrityError("Collection unavailable")
+            added = 0
+            while batch:
+                check()
+                added += target.executemany(
+                    "INSERT OR IGNORE INTO collection_items(collection_id,file_path) VALUES(?,?)",
+                    ((collection_id, os.path.normpath(path)) for (path,) in batch),
+                ).rowcount
+                batch = cursor.fetchmany(1024)
+            check()
+            return collection_id, added
+
     def remove_from_collection(self, collection_id, file_paths):
         self.conn.executemany(
             "DELETE FROM collection_items WHERE collection_id=? AND file_path=?",
@@ -384,6 +419,7 @@ class AudioFilters:
     harmonicity: tuple[float, float] = (0, 100)
     noisiness: tuple[float, float] = (0, 100)
     ucs_codes: tuple[str, ...] = ()
+    folder_only: bool = False
 
     @classmethod
     def restore(cls, data):
@@ -398,7 +434,9 @@ class AudioFilters:
                 return cls()
             fields: dict[str, Any] = {key: str(data.get(key) or "").strip() for key in
                       ("category", "fmt", "library", "subcategory", "cateid", "keywords", "exclude")}
-            flags: dict[str, Any] = {key: data.get(key) is True for key in ("any_term", "natural", "translate", "synonyms", "relevance")}
+            flags: dict[str, Any] = {key: data.get(key) is True for key in (
+                "any_term", "natural", "translate", "synonyms", "relevance", "folder_only"
+            )}
             if isinstance(data.get("lexicon"), (list, tuple)):
                 fields["lexicon"] = tuple(line for line in data["lexicon"] if isinstance(line, str))
             ranges: dict[str, Any] = {}
@@ -814,11 +852,19 @@ class LibraryQueries:
         if rows:
             return [row[0] for row in rows]
         roots: list[str] = []
-        for directory in sorted(self.get_dir_counts() if counts is None else counts):
-            if any(directory.startswith(root + os.sep) for root in roots):
+        directories = self.get_dir_counts() if counts is None else counts
+        known = {os.path.normcase(os.path.normpath(path)) for path in directories}
+        seen: set[str] = set()
+        for directory in sorted(directories):
+            key = os.path.normcase(os.path.normpath(directory))
+            if key in seen:
                 continue
-            roots = [root for root in roots if not root.startswith(directory + os.sep)]
-            roots.append(directory)
+            seen.add(key)
+            parent = os.path.dirname(key)
+            while parent != key and parent not in known:
+                key, parent = parent, os.path.dirname(parent)
+            if parent == key:
+                roots.append(directory)
         return roots
 
     def incomplete_scan_candidates(self):
@@ -1001,6 +1047,10 @@ class LibraryQueries:
         if query.folder:
             where.append("f.path LIKE ? ESCAPE '!'")
             parameters.append(_folder_pattern(query.folder))
+            if filters.folder_only:
+                prefix = os.path.normpath(query.folder).rstrip(os.sep) + os.sep
+                where.append("instr(substr(f.path, ?), ?) = 0")
+                parameters.extend((len(prefix) + 1, os.sep))
         if filters.ucs_codes:
             # A browser selection also matches libraries tagged with CatID alone.
             category_clause = "f.category = ? COLLATE NOCASE"

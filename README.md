@@ -1,8 +1,8 @@
-# SoundExplorer 3.6.21
+# SoundExplorer 3.6.22
 
 SoundExplorer 是一款免费的 Windows x64 本地音效库管理工具。可以用关键词和 UCS 分类筛选素材，在 Space 音色地图中扫听，或将选区和分层音效拖入 DAW。
 
-[下载 Windows 安装包](https://github.com/Meidios/SoundExplorer/releases/latest) · [下载 3.6.21 对应源码](https://github.com/Meidios/SoundExplorer/releases/download/v3.6.21/SoundExplorer-3.6.21-Source.zip) · [各版本源码](docs/source-downloads.md) · [GPL-3.0-only](LICENSE) · [产品介绍](https://www.meidios.cc/products/?app=soundexplorer) · [提交问题或建议](https://github.com/Meidios/SoundExplorer/issues) · [贡献指南 / PRs](CONTRIBUTING.md)
+[下载 Windows 安装包](https://github.com/Meidios/SoundExplorer/releases/latest) · [下载 3.6.22 对应源码](https://github.com/Meidios/SoundExplorer/releases/download/v3.6.22/SoundExplorer-3.6.22-Source.zip) · [各版本源码](docs/source-downloads.md) · [GPL-3.0-only](LICENSE) · [产品介绍](https://www.meidios.cc/products/?app=soundexplorer) · [提交问题或建议](https://github.com/Meidios/SoundExplorer/issues) · [贡献指南 / PRs](CONTRIBUTING.md)
 
 **安装与校验**：在 Releases 下载 `SoundExplorer-版本号-Setup.exe`，用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 与同版 `SHA256SUMS.txt` 核对。升级前请先备份资料库。历版说明、安装包和签名更新清单均保留在[发行记录](https://github.com/Meidios/SoundExplorer/releases)中。
 
@@ -14,7 +14,7 @@ SoundExplorer 原创代码按 [GNU GPL 第 3 版](LICENSE)（仅限该版，`GPL
 
 Copyright (C) MEI (Meidios) and SoundExplorer contributors. SoundExplorer is free software: you can redistribute it and/or modify it under the GNU General Public License **version 3 only**. It comes without warranty to the extent permitted by law. For a Windows release, download the matching `-Source.zip` from [the version index](docs/source-downloads.md), not the development branch.
 
-The [3.6.21 Windows release](docs/release-notes-3.6.21.md) adds grouped searches, drag and drop into collections, and UCS counts for the current library. Create keeps the current results until you choose Generate. Variation still updates as you edit. To upgrade from 3.6.7 or earlier, run the installer manually once.
+The [3.6.22 Windows build](docs/release-notes-3.6.22.md) starts without unpacking the GUI runtime on each launch. It also improves library switching and waveform rendering, and lets you add a folder or a library to a collection. To upgrade from 3.6.7 or earlier, run the installer manually once.
 
 SoundExplorer is a local-first Windows sound-effects library manager built with Python and PySide6. It scans WAV, FLAC, MP3, AIFF, and AIF files; indexes professional metadata; previews audio; detects regions; and exports selections for use in a DAW.
 
@@ -50,9 +50,9 @@ Runtime data is stored under `%LOCALAPPDATA%\SoundExplorer`. Exported regions de
 
 ## Release
 
-For a local check without application launch, use `./scripts/build_release.ps1 -VerifyOnly`. It runs tests, builds under a fresh temporary root and checks the frozen archive, executable, installer, source ZIP, notices and versions. Add `-SkipInstaller` if Inno Setup 6 is unavailable. A normal release build cleans the project's output directories and runs a Windows startup probe. See [publishing and license checks](docs/source-downloads.md#release-checklist).
+For a local check without application launch, use `./scripts/build_release.ps1 -VerifyOnly`. It runs tests, builds under a fresh temporary root and checks the frozen runtime, update helper, installer, source ZIP, notices and versions. Keep `dist/SoundExplorer.exe` and `dist/_internal/` together; the GUI no longer unpacks its dependencies on each launch. Add `-SkipInstaller` if Inno Setup 6 is unavailable. A normal release build cleans the project's output directories and runs a Windows startup probe. See [publishing and license checks](docs/source-downloads.md#release-checklist).
 
-Download the Windows x64 installer from the [product page](https://www.meidios.cc/products/?app=soundexplorer) or [GitHub Releases](https://github.com/Meidios/SoundExplorer/releases/latest). See the [3.6.21 notes](docs/release-notes-3.6.21.md) and the [3.0 upgrade and rollback guide](docs/upgrade-rollback-3.0.md).
+Download the Windows x64 installer from the [product page](https://www.meidios.cc/products/?app=soundexplorer) or [GitHub Releases](https://github.com/Meidios/SoundExplorer/releases/latest). See the [3.6.22 notes](docs/release-notes-3.6.22.md) and the [3.0 upgrade and rollback guide](docs/upgrade-rollback-3.0.md).
 
 **When upgrading from 3.6.11, let queued imports finish first.** A single file still waiting in the old client's queue may need to be dropped into the library again after the upgrade. The source file stays intact. Version 3.6.12 saves queued requests for updates it initiates.
 

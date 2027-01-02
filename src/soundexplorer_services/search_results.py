@@ -1,5 +1,6 @@
-"""Compact, editable result pages shared by the query worker and table model."""
-from collections import OrderedDict
+"""Index snapshots shared by the query worker and the result and folder views."""
+import os
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Mapping, MutableSequence
 from dataclasses import dataclass, field
 from itertools import chain
@@ -10,6 +11,71 @@ from soundexplorer_core.take_query import TakeFilter
 PAGE_SIZE = 500
 RELEASE_BATCH_SIZE = 5000
 _STRIDE = len(RESULT_FIELDS)
+
+
+def folder_key(path):
+    return os.path.normcase(os.path.normpath(path)).rstrip(os.sep) or os.sep
+
+
+@dataclass
+class FolderIndex:
+    """Accumulate direct file counts from leaves to roots, without probing media."""
+
+    roots: list
+    paths: dict
+    children: dict
+    totals: Counter
+    direct: Counter
+    total: int
+
+    @classmethod
+    def build(cls, counts, roots, cancel=None):
+        imports = {folder_key(root): os.path.normpath(root) for root in roots}
+        paths = {}
+        parents = {}
+        children = defaultdict(list)
+        direct = Counter()
+        loose = []
+        outside = set()
+        for directory, count in counts.items():
+            if cancel is not None and cancel.is_set():
+                return None
+            directory = os.path.normpath(directory)
+            key = folder_key(directory)
+            direct[key] += count
+            if key in parents:
+                continue
+            chain = []
+            current = directory
+            ancestor = key
+            while ancestor not in parents and ancestor not in outside:
+                chain.append((ancestor, current))
+                parent = os.path.dirname(current) or os.curdir
+                if parent == current:
+                    break
+                current, ancestor = parent, folder_key(parent)
+            attached = ancestor if ancestor in parents else None
+            for node, path in reversed(chain):
+                if attached is None and node not in imports:
+                    outside.add(node)
+                    continue
+                if attached is not None:
+                    children[attached].append(node)
+                paths[node] = imports.get(node, path)
+                parents[node] = attached
+                attached = node
+            if attached is None and key not in paths:
+                paths[key] = directory
+                loose.append((key, False))
+        totals = direct.copy()
+        for node in reversed(parents):
+            parent = parents[node]
+            if parent is not None:
+                totals[parent] += totals[node]
+        for siblings in children.values():
+            siblings.sort()
+        top = [(root, True) for root in imports if root in totals] + loose
+        return cls(top, paths, dict(children), totals, direct, sum(counts.values()))
 
 
 class _PagedRecords:
@@ -99,6 +165,9 @@ class CompactRows(MutableSequence):
 
     def __len__(self):
         return len(self._records)
+
+    def paths(self):
+        return [record[0] if type(record) is tuple else record["path"] for record in self._records]
 
     @staticmethod
     def _mapping(record):

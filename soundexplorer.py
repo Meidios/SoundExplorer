@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 if __name__ == "__main__":
+    entry_time = time.perf_counter()
     # A frozen CPU worker must enter multiprocessing before creating Qt.
     from multiprocessing import freeze_support
 
@@ -33,11 +34,15 @@ if __name__ == "__main__":
     from soundexplorer_ui.startup import create_application
 
     check_offscreen = "--check-offscreen" in sys.argv[1:]
-    if check_offscreen:
+    benchmark = "--benchmark-startup" in sys.argv[1:]
+    if check_offscreen or benchmark:
         from soundexplorer_ui.startup import prepare_offscreen_check
 
-        prepare_offscreen_check(sys.argv[1:])
+        prepare_offscreen_check(sys.argv[1:], native=benchmark)
     app = create_application(sys.argv)
+    app_time = time.perf_counter()
+    if benchmark:
+        app.setProperty("startupBenchmark", True)
     if check_offscreen and app.platformName() != "offscreen":
         sys.exit(2)
 
@@ -98,6 +103,7 @@ from soundexplorer_services.workers import AnalysisCoordinator, Scanner
 from soundexplorer_ui import theme
 from soundexplorer_ui.analyzer import AnalyzerDialog
 from soundexplorer_ui.audition import AuditionSession
+from soundexplorer_ui.batch import run_job
 from soundexplorer_ui.builder import build_workspace
 from soundexplorer_ui.chrome import ShortcutMenu, WorkspaceWindow, button, describe, menu_section
 from soundexplorer_ui.collection_list import collection_menu
@@ -447,7 +453,7 @@ class MainWindow(WorkspaceWindow):
         if self._device_restore_message:
             QTimer.singleShot(0, self, self._show_device_message)
         self._resume_timer.start(250)
-        if QApplication.platformName() != "offscreen":
+        if QApplication.platformName() != "offscreen" and not QApplication.instance().property("startupBenchmark"):
             self.ucs_mgr.start_updates()
             QTimer.singleShot(2500, self, self._check_updates_on_startup)
             if sys.platform == "win32" and getattr(sys, "frozen", False):
@@ -1202,6 +1208,7 @@ class MainWindow(WorkspaceWindow):
         tab.reference = None
         tab.reference_bounds = None
         self._folder_filter = ""
+        self._filters = replace(self._filters, folder_only=False)
         self._collection_filter = None
         self._results.reference = None
         self._refresh(selection=TableSelection())
@@ -1453,6 +1460,7 @@ class MainWindow(WorkspaceWindow):
                 tr("Library opened. Check configuration folder permissions and free space to save settings."), 10000
             )
         self._folder_filter = ""
+        self._filters = replace(self._filters, folder_only=False)
         self._collection_filter = None
         self._sync_lib_ui()
         self._refresh()
@@ -1478,6 +1486,7 @@ class MainWindow(WorkspaceWindow):
             tab.lib_name = new
             if removed:
                 tab.folder_filter = ""
+                tab.filters = replace(tab.filters, folder_only=False)
                 tab.collection_id = None
                 tab.candidates = None
                 tab.selection = TableSelection()
@@ -1570,6 +1579,7 @@ class MainWindow(WorkspaceWindow):
         name = item.data(Qt.UserRole)
         m = QMenu(self)
         menu_section(m, tr("Library"))
+        collection_menu(m, self, source=self.dbmgr.library_path(name))
         a_rf = m.addAction(menu_icon("refresh"), tr("Refresh"))
         a_rn = m.addAction(menu_icon("edit"), tr("Rename"))
         a_d = m.addAction(menu_icon("trash"), tr("Delete"))
@@ -1609,12 +1619,13 @@ class MainWindow(WorkspaceWindow):
         if self._folder_filter:
             self.folderTree.reveal(self._folder_filter)
 
-    def _sb_folder(self, item, _col):
+    def _sb_folder(self, item, _col, *, folder_only=False):
         f = item.data(0, Qt.UserRole)
         if f is not None:
             self._active_tab.library_scope = None
             self._active_tab.authorized_only = False
             self._folder_filter = f
+            self._filters = replace(self._filters, folder_only=folder_only and bool(f))
             self._collection_filter = None
             self.colList.blockSignals(True)
             self.colList.clearSelection()
@@ -1631,6 +1642,8 @@ class MainWindow(WorkspaceWindow):
         if folder:
             m = QMenu(self)
             menu_section(m, tr("Folder"))
+            only = m.addAction(menu_icon("folder"), tr("Show files in this folder only"))
+            collection_menu(m, self, source=self.db.path, folder=folder)
             a_rf = m.addAction(menu_icon("refresh"), tr("Refresh"))
             a_op = m.addAction(menu_icon("folder_open"), tr("Open in Explorer"))
             roots = {normalize_path(root) for root in self.db.get_scan_roots()}
@@ -1640,7 +1653,10 @@ class MainWindow(WorkspaceWindow):
             a_rm = m.addAction(menu_icon("collection_remove"), label)
             act = m.exec(self.folderTree.mapToGlobal(pos))
             m.deleteLater()
-            if act == a_rf:
+            if act == only:
+                self.folderTree.setCurrentItem(item)
+                self._sb_folder(item, 0, folder_only=True)
+            elif act == a_rf:
                 self._start_scan([folder])
             elif act == a_op:
                 target = folder if os.path.isdir(folder) else os.path.dirname(folder)
@@ -1680,8 +1696,10 @@ class MainWindow(WorkspaceWindow):
                         and (normalize_path(tab.folder_filter) + os.sep).startswith(prefix)
                     ):
                         tab.folder_filter = ""
+                        tab.filters = replace(tab.filters, folder_only=False)
                 if self._folder_filter and (normalize_path(self._folder_filter) + os.sep).startswith(prefix):
                     self._folder_filter = ""
+                    self._filters = replace(self._filters, folder_only=False)
                 self._update_tab_label()
                 self._refresh()
                 self.ucsBrowser.refresh_library()
@@ -1710,6 +1728,7 @@ class MainWindow(WorkspaceWindow):
                 self._active_tab.library_scope = None
                 self._collection_filter = cid
                 self._folder_filter = ""
+                self._filters = replace(self._filters, folder_only=False)
                 self.folderTree.blockSignals(True)
                 self.folderTree.clearSelection()
                 self.folderTree.setCurrentItem(None)
@@ -1793,6 +1812,37 @@ class MainWindow(WorkspaceWindow):
         except (OSError, sqlite3.Error) as error:
             self._show_warning_message(tr("Cannot add files to collection. ") + tr(recovery_advice(error)))
             return
+        self._collection_added(cid, added)
+
+    def _store_collection_scope(self, cid, source, folder):
+        if self._closing:
+            return
+        name = None
+        if cid is None:
+            name, accepted = QInputDialog.getText(self, tr("New Collection"), tr("Collection name:"))
+            if not accepted or not name.strip():
+                return
+            name = name.strip()
+        repository = self.coldb
+
+        def store(worker):
+            try:
+                result = repository.add_indexed_files(source, folder, cid, name, worker.check)
+                return result or (None, 0)
+            except InterruptedError:
+                raise
+            except (OSError, sqlite3.Error) as error:
+                raise RuntimeError(tr("Cannot add files to collection. ") + tr(recovery_advice(error))) from error
+
+        result = run_job(self, tr("Add to Collection"), store)
+        if result is None or self._closing:
+            return
+        if result[0] is None:
+            self.statusBar().showMessage(tr("No matching files"), 3500)
+        else:
+            self._collection_added(*result)
+
+    def _collection_added(self, cid, added):
         if added:
             scroll = self.colList.verticalScrollBar().value()
             self._update_col_list()
@@ -2094,7 +2144,7 @@ class MainWindow(WorkspaceWindow):
     def _sel(self):
         self._results.pending_selection = None
         if not self._closing and not self.tbl._arrow_pending:
-            self._request_preview(self._settings["auto_play"], 0)
+            self._request_preview(self._settings["auto_play"] and not self.tbl.model().context_press, 0)
 
     def _dbl(self):
         self._request_preview(True, 0)
@@ -2586,6 +2636,7 @@ class MainWindow(WorkspaceWindow):
 
 # ═══════════════════════════════════════════════════════════════
 if __name__ == "__main__":
+    imports_time = time.perf_counter()
     for fname in ("icon.ico", "icon.png", "icon.svg"):
         path = os.path.join(RESOURCE_DIR, fname)
         if os.path.isfile(path):
@@ -2594,6 +2645,10 @@ if __name__ == "__main__":
     win = MainWindow()
     if win.startup_error:
         sys.exit(1)
+    if benchmark:
+        from soundexplorer_ui.startup import benchmark_workspace
+
+        sys.exit(benchmark_workspace(app, win, entry_time, app_time, imports_time))
     if check_offscreen:
         from soundexplorer_ui.startup import check_workspace
 

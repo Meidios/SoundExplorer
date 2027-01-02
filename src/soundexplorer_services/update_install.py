@@ -104,7 +104,7 @@ def cleanup_update_cache(root):
     return True
 
 
-def _app_version(path):
+def _app_version(path, filenames=("SoundExplorer.exe",)):
     if os.name != "nt":
         return ""
     import win32api
@@ -114,7 +114,7 @@ def _app_version(path):
         name = win32api.GetFileVersionInfo(str(path), prefix + r"\OriginalFilename")
         product = win32api.GetFileVersionInfo(str(path), prefix + r"\ProductName")
         version = win32api.GetFileVersionInfo(str(path), prefix + r"\ProductVersion")
-        if name == "SoundExplorer.exe" and product == "SoundExplorer":
+        if name in filenames and product == "SoundExplorer":
             updates.version_number(version)
             return version
     except (win32api.error, UpdateError):
@@ -123,7 +123,7 @@ def _app_version(path):
 
 
 def _retired_worker(path):
-    version = _app_version(path)
+    version = _app_version(path, ("SoundExplorer.exe", WORKER))
     return bool(version) and updates.version_number(version) <= updates.version_number(__version__)
 
 
@@ -164,7 +164,7 @@ def _event_name(token, kind):
 
 
 class Handoff:
-    """The helper can install only after an explicit commit AND both original processes exiting."""
+    """Installation requires an explicit commit and a full host exit."""
 
     def __init__(self):
         import _winapi
@@ -204,20 +204,34 @@ def _event(stack, kind, token, *, create=False):
     return handle
 
 
+def _copy_worker(root, cancelled):
+    import shutil
+
+    source = Path(sys.executable).resolve().parent / "_internal" / WORKER
+    expected = getattr(sys, "_soundexplorer_update_sha256", "")
+    if not expected or _app_version(source, (WORKER,)) != __version__:
+        raise UpdateError("The update helper failed verification.")
+    helper = root / WORKER
+    with read_locked(source) as original, NamedTemporaryFile(dir=root, suffix=".part", delete_on_close=False) as temp:
+        shutil.copyfileobj(original, temp, 1024 * 1024)
+        temp.flush()
+        temp.seek(0)
+        if hashlib.file_digest(temp, "sha256").hexdigest() != expected:
+            raise UpdateError("The update helper failed verification.")
+        if cancelled():
+            raise Cancelled
+        temp.close()
+        os.replace(temp.name, helper)
+    return helper, expected
+
+
 def stage_helper(release, settings, cancelled):
     import _winapi
-    import shutil
 
     check_host()
     updates.confirmed_release(release)
     root = update_root()
-    helper = root / WORKER
-    # An independent copy can display progress while Setup replaces the installed executable.
-    with NamedTemporaryFile(dir=root, suffix=".part", delete_on_close=False) as temp:
-        with open(sys.executable, "rb") as src:
-            shutil.copyfileobj(src, temp, 1024 * 1024)
-        temp.close()
-        os.replace(temp.name, helper)
+    helper, expected = _copy_worker(root, cancelled)
     with NamedTemporaryFile(dir=root, suffix=".part", delete_on_close=False) as temp:
         temp.write(release.manifest)
         temp.close()
@@ -225,13 +239,13 @@ def stage_helper(release, settings, cancelled):
 
     handoff = Handoff()
     try:
-        with read_locked(helper) as copied, open(sys.executable, "rb") as original:
-            if hashlib.file_digest(copied, "sha256").digest() != hashlib.file_digest(original, "sha256").digest():
+        with read_locked(helper) as copied:
+            if hashlib.file_digest(copied, "sha256").hexdigest() != expected:
                 raise UpdateError("The update helper failed verification.")
             if cancelled():
                 raise Cancelled
             handoff.process = subprocess.Popen(
-                [str(helper), "--install-update", handoff.token, str(os.getpid()), str(os.getppid()),
+                [str(helper), "--install-update", handoff.token, str(os.getpid()), "0",
                  hashlib.sha256(release.manifest).hexdigest(), json.dumps(settings)],
                 cwd=root, env=child_environment(),
             )
@@ -275,7 +289,7 @@ def apply_update(token, pid, boot_pid, manifest_hash, status):
     with ExitStack() as stack:
         ready, commit, cancel = [_event(stack, name, token) for name in ("ready", "commit", "cancel")]
         hosts = []
-        for process_id in (pid, boot_pid):
+        for process_id in ((pid, boot_pid) if int(boot_pid) else (pid,)):
             handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, int(process_id))
             stack.callback(_winapi.CloseHandle, handle)
             hosts.append(handle)

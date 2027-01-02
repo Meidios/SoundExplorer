@@ -153,11 +153,11 @@ class AuditionSession(QObject):
         window = self.parent()
         if self.controller.closed:
             return
-        paths = window.tbl.get_selected_paths()
-        if len(paths) != 1:
-            self.reset(len(paths))
+        count = window.tbl.selection_count()
+        if count != 1:
+            self.reset(count)
             return
-        path = os.path.normpath(paths[0])
+        path = os.path.normpath(window.tbl.get_selected_paths()[0])
         row = window.tbl.currentRow()
         model = window.tbl.model()
         segment = None

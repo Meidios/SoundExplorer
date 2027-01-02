@@ -3,6 +3,7 @@
 import ctypes
 import os
 import sys
+from importlib import import_module
 from pathlib import Path
 from threading import Timer
 
@@ -24,6 +25,12 @@ def lock_storage(directory):
     return lock
 
 
+def _warm_dependencies():
+    QFontDatabase.families(QFontDatabase.WritingSystem.Latin)
+    import_module("soundexplorer_core.storage")
+    import_module("soundexplorer_core.metadata")
+
+
 def create_application(argv):
     if sys.platform == "win32":
         try:
@@ -33,11 +40,7 @@ def create_application(argv):
     app = QApplication(argv)
     app.setStyle("Fusion")
     if app.platformName() == "windows":
-        # A writing-system query populates the font metadata needed by the
-        # first multi-family stylesheet. Let PortAudio enter native device
-        # discovery before competing for the GIL. Never delay a fast import
-        # just to start the timer. Only QFontDatabase runs off the UI thread.
-        warmup = Timer(0.1, QFontDatabase.families, (QFontDatabase.WritingSystem.Latin,))
+        warmup = Timer(0.1, _warm_dependencies)
         warmup.start()
         try:
             import sounddevice  # noqa: F401 -- initialize PortAudio on the main thread
@@ -47,12 +50,12 @@ def create_application(argv):
     return app
 
 
-def prepare_offscreen_check(args):
-    """Never fall back to normal application paths or a desktop platform in this mode."""
+def prepare_offscreen_check(args, *, native=False):
+    """Allow checks only in isolated kits, never using the installed data roots."""
     from soundexplorer_core.runtime import RuntimePaths
     from soundexplorer_core.safety import read_object
 
-    if args != ["--check-offscreen"]:
+    if args != (["--benchmark-startup"] if native else ["--check-offscreen"]):
         raise SystemExit(2)
     base = Path.cwd().resolve() / "beta-runtime"
     for kind, leaf in (("DATA", "data-home"), ("LEGACY", "empty-legacy"), ("TRANSFER", "transfer")):
@@ -64,10 +67,50 @@ def prepare_offscreen_check(args):
     except (OSError, ValueError, RecursionError):
         raise SystemExit(2) from None
     if config.get("auto_play") is not False or any(
-        config.get(key) for key in ("db_dir", "cache_dir", "transfer_dir", "locked_tabs")
+        config.get(key) for key in ("db_dir", "cache_dir", "transfer_dir", "locked_tabs", "mcp_enabled")
     ):
         raise SystemExit(2)
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    if native:
+        if sys.platform != "win32" or any(
+            config.get(key) is not False for key in ("auto_check_updates", "enable_gpu_analysis")
+        ):
+            raise SystemExit(2)
+        os.environ["QT_QPA_PLATFORM"] = "windows"
+    else:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+
+def benchmark_workspace(app, window, entry, application, imports):
+    import json
+    from time import perf_counter
+
+    from PySide6.QtCore import QEvent, QObject
+
+    stamps = dict(entry=entry, application=application, imports=imports, window=perf_counter())
+
+    class FirstPaint(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Paint and window.tbl.rowCount() and "paint" not in stamps:
+                QTimer.singleShot(0, window, finish)
+            return False
+
+    def finish():
+        if "paint" not in stamps:
+            stamps["paint"] = perf_counter()
+            window.close()
+
+    observer = FirstPaint(window)
+    window.tbl.viewport().installEventFilter(observer)
+    window.setAttribute(Qt.WA_DontShowOnScreen)
+    window.show()
+    QTimer.singleShot(60_000, window, window.close)
+    result = app.exec()
+    if result or not window._closed or "paint" not in stamps or app.platformName() != "windows":
+        return 1
+    report = Path.cwd() / "beta-runtime" / f"startup-{os.getpid()}.json"
+    with report.open("x", encoding="utf-8") as stream:
+        json.dump(stamps, stream)
+    return 0
 
 
 def check_workspace(app, window):

@@ -12,6 +12,10 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.check_frozen import REQUIRED_FILES, runtime_files
+
 
 def write_fixture(path, rate, channels, mask, seconds):
     """One 250 ms marker per second, moving to the next channel each second."""
@@ -86,32 +90,48 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def components(directory):
+    runtime = directory / "_internal"
+    files = {item.relative_to(runtime).as_posix(): item for item in runtime_files(runtime)}
+    if not REQUIRED_FILES.issubset(files):
+        raise ValueError("The directory build is missing runtime files.")
+    for name in ("SoundExplorer.exe", "SoundExplorer.MCP.exe", "integrations/reaper/SoundExplorer_Bridge.lua"):
+        item = directory / name
+        if not item.is_file() or item.resolve() != item.absolute():
+            raise ValueError(f"Missing or linked component: {name}")
+        yield item, "staging\\" + item.name
+    for name, item in files.items():
+        yield item, "staging\\_internal\\" + name.replace("/", "\\")
+
+
 def prepare(build, include_long):
     launcher = build / "Start-SoundExplorer-Beta.cmd"
     executable = build / "dist" / "SoundExplorer.exe"
     manifest = build / "SHA256SUMS.txt"
     if not executable.is_file() or not (launcher.is_file() or manifest.is_file()):
         raise ValueError("Pass the output directory from build_release.ps1 -Isolated or -VerifyOnly.")
-    expected = digest(executable)
-    if not launcher.is_file():
-        # VerifyOnly deliberately omits the launcher. Match dist to the recorded staging copy.
-        if expected + r"  staging\SoundExplorer.exe" not in manifest.read_text(encoding="ascii").splitlines():
+    records = []
+    if manifest.is_file():
+        records = manifest.read_text(encoding="ascii").splitlines()
+        if digest(executable) + r"  staging\SoundExplorer.exe" not in records:
             raise ValueError("Executable does not match the verification manifest.")
         launcher = Path(__file__).with_name("Start-SoundExplorer-Beta.cmd")
+    expected = {item: (digest(item), name) for item, name in components(executable.parent)}
+    if records:
+        staged = []
+        for line in records:
+            name = line.partition("  ")[2]
+            if name.startswith("staging\\") and not name.startswith("staging\\licenses\\"):
+                staged.append(line)
+        if sorted(staged) != sorted(f"{value}  {name}" for value, name in expected.values()):
+            raise ValueError("Runtime or integration does not match the verification manifest.")
     root = Path(tempfile.mkdtemp(prefix="audio-check-", dir=build))
-    (root / "dist").mkdir()
-    copy = root / "dist" / executable.name
-    shutil.copyfile(executable, copy)
-    if digest(copy) != expected:
-        raise ValueError("Executable changed while preparing the test library.")
-    for relative in ("SoundExplorer.MCP.exe", "integrations/reaper/SoundExplorer_Bridge.lua"):
-        component = executable.parent / relative
-        if component.is_file():
-            target = copy.parent / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(component, target)
-            if digest(component) != digest(target):
-                raise ValueError(f"Component changed while preparing the test library: {relative}")
+    for component, (value, name) in expected.items():
+        target = root / component.relative_to(build)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(component, target)
+        if digest(target) != value:
+            raise ValueError(f"Component changed while preparing the test library: {name}")
     seed_library(root, include_long)
     shutil.copyfile(launcher, root / launcher.name)
     return root

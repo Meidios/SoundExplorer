@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "soundexplorer"
-version = "3.6.21"
+version = "3.6.22"
 description = "Local-first sound effects library manager for Windows"
 readme = "README.md"
 license = "GPL-3.0-only"

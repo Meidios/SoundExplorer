@@ -131,6 +131,7 @@ def test_verification_build_skips_launch_and_preserves_install_identity():
     sources = [line for line in installer.splitlines() if line.startswith("Source:")]
     assert sources == [
         r'Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer.MCP.exe"; DestDir: "{app}"; Flags: onlyifdoesntexist',
+        r'Source: "{#ExtractFileDir(SourceExe)}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs',
         'Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion',
         r'Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer_Bridge.lua"; DestDir: "{app}\integrations\reaper"; Flags: ignoreversion',
     ] + [
@@ -252,6 +253,12 @@ def test_offscreen_check_requires_a_scoped_kit(monkeypatch, tmp_path):
     config.write_text('{"auto_play":false}', encoding="utf-8")
     with pytest.raises(SystemExit, match="2"):
         prepare_offscreen_check(["--check-offscreen", "-platform", "windows"])
+    with pytest.raises(SystemExit, match="2"):
+        prepare_offscreen_check(["--benchmark-startup"], native=True)
+    config.write_text('{"auto_play":false,"mcp_enabled":true}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="2"):
+        prepare_offscreen_check(["--check-offscreen"])
+    config.write_text('{"auto_play":false}', encoding="utf-8")
     prepare_offscreen_check(["--check-offscreen"])
 
 
@@ -276,3 +283,39 @@ def test_verification_kit_rejects_changed_executable(tmp_path):
     with pytest.raises(ValueError, match="manifest"):
         prepare(tmp_path, False)
     assert not list(tmp_path.glob("audio-check-*"))
+
+
+def test_verification_kit_requires_exact_runtime(tmp_path, monkeypatch):
+    import pytest
+
+    from scripts import prepare_audio_check as kit
+    from scripts.check_frozen import REQUIRED_FILES, WORKER
+
+    directory = tmp_path / "dist"
+    runtime = directory / "_internal"
+    for name in ("SoundExplorer.exe", "SoundExplorer.MCP.exe", "integrations/reaper/SoundExplorer_Bridge.lua"):
+        item = directory / name
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_bytes(b"component")
+    with pytest.raises(ValueError, match="runtime directory"):
+        list(kit.components(directory))
+    for name in REQUIRED_FILES - {WORKER}:
+        item = runtime / name
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_bytes(b"runtime")
+    with pytest.raises(ValueError, match="missing runtime"):
+        list(kit.components(directory))
+    worker = runtime / WORKER
+    worker.write_bytes(b"worker")
+    manifest = tmp_path / "SHA256SUMS.txt"
+    manifest.write_text("\n".join(f"{kit.digest(item)}  {name}" for item, name in kit.components(directory)), "ascii")
+    monkeypatch.setattr(kit, "seed_library", lambda *_: None)
+    root = kit.prepare(tmp_path, False)
+    assert (root / "dist" / "_internal" / WORKER).read_bytes() == b"worker"
+    worker.write_bytes(b"modified")
+    with pytest.raises(ValueError, match="manifest"):
+        kit.prepare(tmp_path, False)
+    worker.write_bytes(b"worker")
+    (runtime / "unknown.dll").write_bytes(b"extra")
+    with pytest.raises(ValueError, match="manifest"):
+        kit.prepare(tmp_path, False)

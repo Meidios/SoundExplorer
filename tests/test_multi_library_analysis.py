@@ -151,14 +151,15 @@ def test_real_a_b_a_c_analysis_order_and_ui(window, monkeypatch, tmp_path):
 
     a_first = add_gate(files["A"][0])
     b_first = add_gate(files["B"][0])
-    a_second = add_gate(files["A"][0])
     c_first = add_gate(files["C"][0])
+    reads = []
     original_stream = workers.stream_waveform_and_prefix
 
     def gated_stream(path, *args, **kwargs):
         key = os.path.normcase(os.path.abspath(path))
         gate = None
         with gate_lock:
+            reads.append(key)
             queue = gate_queues.get(key)
             if queue:
                 gate = queue.popleft()
@@ -185,6 +186,9 @@ def test_real_a_b_a_c_analysis_order_and_ui(window, monkeypatch, tmp_path):
         # per-file progress signal from the real analysis worker.
         wait_until(lambda: "/4" in item_for(window, "A").toolTip())
         assert "/4" in item_for(window, "A").toolTip()
+        wait_until(lambda: all(window.db.get_by_path(path)["analysis_state"] == "ready" for path in files["A"][1:]))
+        a_second = add_gate(files["A"][1])
+        queue_analysis_rows(db_paths["A"], files["A"][1:2])
 
         # Switching to B queues A ahead of untouched C, then starts B after A exits.
         window._switch_lib("B")
@@ -217,6 +221,7 @@ def test_real_a_b_a_c_analysis_order_and_ui(window, monkeypatch, tmp_path):
 
         a_second["release"].set()
         wait_until(lambda: c_first["entered"].is_set())
+        assert reads.count(os.path.normcase(os.path.abspath(files["A"][0]))) == 1
         assert window._analysis_coordinator.db_path == db_paths["C"]
         assert window.task.isHidden()
         assert "background analysis" in item_for(window, "C").toolTip().lower()
@@ -341,17 +346,17 @@ def test_parallel_analysis_preempts_only_the_competing_disk(media_volumes, windo
         assert a.parallel_jobs == 2 and a.foreground and not b.foreground
         assert window.task.owner is a
         window._switch_lib("C")
-        wait_until(lambda: a._stop)
-        assert not b._stop and "C" not in calls
+        wait_until(lambda: a.draining)
+        assert not a._stop and not b.draining and not b._stop and "C" not in calls
         gates["A"].set()
         wait_until(lambda: "C" in calls)
         assert window.task.owner is work._active[paths["C"]]
         assert work._active[paths["B"]] is b and not b._stop
         assert calls.count("A") == 1
         gates["C"].set()
-        wait_until(lambda: calls.count("A") == 2)
         gates["B"].set()
         wait_until(lambda: not work._active and not work._analysis_queue)
+        assert sorted(calls) == ["A", "B", "C"]
         for path in paths.values():
             db = AudioDatabase(path, worker=True)
             try:

@@ -5,10 +5,10 @@
   #define OutputDir "..\release"
 #endif
 #ifndef AppVersion
-  #define AppVersion "3.6.21"
+  #define AppVersion "3.6.22"
 #endif
 #ifndef AppVersionNumber
-  #define AppVersionNumber "3.6.21.65535"
+  #define AppVersionNumber "3.6.22.65535"
 #endif
 #define AppUserModelID "SoundExplorer"
 
@@ -42,6 +42,7 @@ DisableProgramGroupPage=yes
 [Files]
 ; Keep MCP first so ExtractTemporaryFile doesn't decompress the GUI on upgrades.
 Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer.MCP.exe"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "{#ExtractFileDir(SourceExe)}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ExtractFileDir(SourceExe)}\SoundExplorer_Bridge.lua"; DestDir: "{app}\integrations\reaper"; Flags: ignoreversion
 Source: "{#ExtractFileDir(SourceExe)}\licenses\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
