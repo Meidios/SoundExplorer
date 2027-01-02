@@ -27,6 +27,18 @@ from soundexplorer_services import preview, workers
 from soundexplorer_services.waveform_cache import WaveformStore
 
 
+def test_cancelled_stereo_and_silent_features():
+    rate = 48000
+    tone = (0.4 * np.sin(2 * np.pi * 440 * np.arange(rate) / rate)).astype(np.float32)
+    same = compute_features(np.column_stack((tone, tone)), rate)
+    opposite = compute_features(np.column_stack((tone, -tone)), rate)
+    assert opposite.rms_db == pytest.approx(same.rms_db)
+    assert opposite.brightness == pytest.approx(same.brightness)
+    assert opposite.crest_factor_db == pytest.approx(3.01, abs=0.01)
+    silent = compute_features(np.zeros((rate, 2)), rate)
+    assert silent.crest_factor_db is None and silent.brightness is None
+
+
 def test_features_cover_silence_short_audio_and_similarity() -> None:
     sample_rate = 48_000
     time = np.arange(sample_rate, dtype=np.float64) / sample_rate

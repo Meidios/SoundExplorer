@@ -81,6 +81,7 @@ class SearchRequest:
     segment: bool = False
     segment_cache: Path | None = None
     segment_deduplicate: bool = True
+    loop_index_dir: str | None = None
 
 
 def connect(path, cancel, *, statistics=False):
@@ -127,7 +128,7 @@ def _reference_features(request, cancel):
         )
 
 
-def similarity_distances(matrix, target, weights_by_name, stats, cancel):
+def similarity_distances(matrix, target, weights_by_name, stats, cancel, *, supplied=False):
     # Normalize each feature across unique candidates. Keep only one column of
     # scratch space and check for cancellation between percentile calculations.
     energy = np.zeros(len(matrix))
@@ -149,9 +150,20 @@ def similarity_distances(matrix, target, weights_by_name, stats, cancel):
             low, high = np.percentile(column[valid], [25, 75])
             spread = high - low if high - low > 1e-9 else 1.0
         weight = (weights_by_name or FEATURE_WEIGHTS).get(name, FEATURE_WEIGHTS[name])
+        if supplied:
+            # A little dither in quiet gaps can add thousands of zero crossings
+            # and false transients. Bound each feature's influence on this match.
+            if name == "integrated_lufs":
+                spread = max(spread, 12.0)
+                weight *= .1
+            if name in ("zero_crossing_rate", "transient_density"):
+                weight *= .5
+        delta = (column[valid] - value) / spread
+        if supplied:
+            delta = delta / np.hypot(1., delta / 2.)
         common += valid
         weights[valid] += weight
-        energy[valid] += weight * ((column[valid] - value) / spread) ** 2
+        energy[valid] += weight * delta ** 2
     distances = np.full(len(matrix), np.inf)
     valid = (common >= 5) & (weights > 0)
     distances[valid] = np.sqrt(energy[valid] / weights[valid])
