@@ -1,0 +1,76 @@
+name: macOS PKG
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Select a native runner, or both release architectures
+        type: choice
+        options:
+          - both
+          - macos-15
+          - macos-26
+          - macos-15-intel
+        default: both
+        required: true
+permissions:
+  contents: read
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only use standard GitHub-hosted native runners. A manual retry can
+        # validate one missing architecture without rebuilding a verified one.
+        include: ${{ fromJSON(inputs.target == 'macos-15' && '[{"runner":"macos-15","arch":"arm64"}]' || inputs.target == 'macos-26' && '[{"runner":"macos-26","arch":"arm64"}]' || inputs.target == 'macos-15-intel' && '[{"runner":"macos-15-intel","arch":"x86_64"}]' || '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x86_64"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.12.11"
+          python-version: "3.13"
+          enable-cache: false
+      - name: Prepare native environment
+        run: |
+          set -eo pipefail
+          sw_vers
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          uv sync --locked --dev --no-install-project
+      - name: Build native application and PKG
+        run: |
+          source .venv/bin/activate
+          bash macos/package.sh
+      - name: Install and check installed application
+        run: |
+          set -eo pipefail
+          source .venv/bin/activate
+          test ! -e /Applications/SoundExplorer.app
+          sudo installer -pkg dist/*.pkg -target /
+          test -x /Applications/SoundExplorer.app/Contents/MacOS/SoundExplorer
+          test -x /Applications/SoundExplorer.app/Contents/MacOS/SoundExplorer.MCP
+          codesign --verify --deep --strict /Applications/SoundExplorer.app
+          pkgutil --pkg-info io.github.meidios.SoundExplorer.pkg
+          PYTHONPATH=src python -u -m macos.verify
+      - name: Test installed MCP with allowed and denied operations
+        env:
+          SE_TEST_MCP_EXE: /Applications/SoundExplorer.app/Contents/MacOS/SoundExplorer.MCP
+        run: |
+          source .venv/bin/activate
+          export TMPDIR="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)"
+          python -m pytest tests/test_mcp.py::test_real_stdio_and_gui tests/test_mcp.py::test_collection_workflow_over_stdio --tb=short -ra
+      - name: Archive PKG for verification
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: SoundExplorer-${{ matrix.arch }}
+          path: dist/*.pkg
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
