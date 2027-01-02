@@ -1330,7 +1330,7 @@ class MainWindow(WorkspaceWindow):
             path = None
             try:
                 path = self.dbmgr.library_path(n)
-                cnt = self.db.total_count() if n == self._lib_name else self.dbmgr.library_count(n, prepare=True)
+                cnt = self.db.live_count() if n == self._lib_name else self.dbmgr.library_count(n, prepare=True)
                 count = f"{cnt:,}"
             except (sqlite3.Error, OSError) as error:
                 logging.warning("Cannot read library count (%s)", error_code(error))
@@ -1569,7 +1569,8 @@ class MainWindow(WorkspaceWindow):
 
     def _quick_add_folder(self):
         d = QFileDialog.getExistingDirectory(self, tr("Select folder"))
-        (self._start_scan([d]) if d else None)
+        if d:
+            self._work.add_folder(d)
 
     def _lib_ctx(self, pos):
         self._finish_library_selection()
@@ -1602,6 +1603,8 @@ class MainWindow(WorkspaceWindow):
     def _update_folder_tree(self):
         self._folder_token += 1
         self.folderTree.begin_refresh(self.db.path)
+        self._select_folder_filter()
+        self._work.sync_folder_status()
         self._search.request_folders(self.db.path, self._folder_token)
 
     def _folders_ready(self, token, dc, roots):
@@ -1611,6 +1614,7 @@ class MainWindow(WorkspaceWindow):
             self.statusBar().showMessage(tr("Could not load library folders"), 5000)
             return
         total = self.folderTree.populate(dc, roots, self._folder_filter)
+        self._work.sync_folder_status()
         current = self.libList.currentItem()
         if current and current.data(Qt.UserRole) == self._lib_name:
             current.setText(f"  {self._lib_name}  ({total:,})")
@@ -1700,10 +1704,12 @@ class MainWindow(WorkspaceWindow):
                 if self._folder_filter and (normalize_path(self._folder_filter) + os.sep).startswith(prefix):
                     self._folder_filter = ""
                     self._filters = replace(self._filters, folder_only=False)
+                self.folderTree.discard_folder(folder, self._folder_filter)
                 self._update_tab_label()
                 self._refresh()
                 self.ucsBrowser.refresh_library()
                 self._update_sidebar()
+                self.statusBar().showMessage(tr("Removed from index: {0}. Original audio kept.", folder), 6000)
 
     # ── Collections ──
     def _update_col_list(self):

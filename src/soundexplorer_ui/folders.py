@@ -30,6 +30,7 @@ class FolderTree(QTreeWidget):
         self._library = None
         self._initial_library = None
         self._branches = {}
+        self._scan_rows = []
         self._states = {}
         self._index = None
         self._pending = deque()
@@ -46,6 +47,30 @@ class FolderTree(QTreeWidget):
         self.header().setMinimumSectionSize(self.viewport().width())
 
     def begin_refresh(self, library):
+        # Leave the last valid tree visible until its replacement is ready.
+        if library != self._library:
+            self._reset_tree(library)
+
+    def discard_folder(self, directory, selected):
+        index = self._index
+        if index is None:
+            return
+        root = folder_key(directory)
+
+        def keep(key):
+            return key != root and not key.startswith(root + os.sep)
+
+        counts = {index.paths[key]: n for key, n in index.direct.items() if keep(key)}
+        roots = [index.paths[key] for key, imported in index.roots if imported and keep(key)]
+        # A collapsed root may never have emitted a collapse signal. Preserve it
+        # when the new one-root tree would otherwise expand automatically.
+        for key, branch in self._branches.items():
+            if keep(key) and key in branch:
+                self._remember(branch[key], branch[key].isExpanded())
+        self.populate(counts, roots, selected)
+
+    def _reset_tree(self, library):
+        self._scan_rows.clear()
         if self._initial_library is None:
             self._initial_library = library
         self._library = library
@@ -59,7 +84,7 @@ class FolderTree(QTreeWidget):
     def populate(self, counts, roots, selected):
         with QSignalBlocker(self):
             self.setAnimated(False)
-            self.begin_refresh(self._library)
+            self._reset_tree(self._library)
             index = counts if isinstance(counts, FolderIndex) else FolderIndex.build(counts, roots)
             self._index = index
             self._closed_icon, self._open_icon = icon("folder"), icon("folder_open")
@@ -72,6 +97,8 @@ class FolderTree(QTreeWidget):
             self._fill_batch()
             if selected:
                 self.reveal(selected)
+            else:
+                self.setCurrentItem(all_files)
             self.sync_motion()
         return index.total
 
@@ -135,6 +162,37 @@ class FolderTree(QTreeWidget):
             directory, nearest = self._target
             self._target = None
             self.reveal(directory, nearest=nearest)
+
+    def set_scan_status(self, folders, *, reveal=None):
+        """Decorate indexed roots or add non-selectable pending rows without querying the disk."""
+        with QSignalBlocker(self):
+            for item, original in self._scan_rows:
+                if original is None:
+                    self.takeTopLevelItem(self.indexOfTopLevelItem(item))
+                else:
+                    item.setText(0, original)
+            self._scan_rows.clear()
+            position = 1 if self.topLevelItemCount() else 0
+            for directory, state in folders:
+                root = Path(directory)
+                key = folder_key(directory)
+                item = self._branches.get(key, {}).get(key)
+                if item is None:
+                    item = QTreeWidgetItem()
+                    item.setFlags(Qt.ItemIsEnabled)
+                    item.setToolTip(0, directory)
+                    item.setIcon(0, icon("folder"))
+                    self.insertTopLevelItem(position, item)
+                    position += 1
+                    self._scan_rows.append((item, None))
+                    label = root.name or directory
+                else:
+                    label = item.text(0)
+                    self._scan_rows.append((item, label))
+                item.setText(0, f"{state} · {label}")
+                if reveal and root == Path(reveal):
+                    self.scrollToItem(item)
+                    self.horizontalScrollBar().setValue(0)
 
     def reveal(self, directory, *, nearest=False):
         folder = Path(os.path.normpath(directory))

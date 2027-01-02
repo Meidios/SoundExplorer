@@ -389,7 +389,7 @@ def test_scanner_failure_always_finishes_and_persists_session(tmp_path: Path, mo
     root.mkdir()
     database = module.AudioDatabase(str(tmp_path / "library.db"))
 
-    def fail_scan_states(_self, roots):
+    def fail_scan_states(_self, roots, *, cancelled=None):
         assert roots == [str(root)]
         raise PermissionError("simulated database failure", str(root))
 

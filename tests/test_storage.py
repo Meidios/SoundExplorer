@@ -316,6 +316,52 @@ def test_unfiltered_local_snapshot_uses_sequential_reads_only_for_large_dense_li
         check(False)
 
 
+def test_folder_query_counts_and_scoped_snapshot(tmp_path: Path) -> None:
+    db = AudioDatabase(str(tmp_path / "library.db"))
+    with closing(db.conn):
+        roots = [tmp_path / f"Pack{i:02}" for i in range(18)]
+        root = roots[0] / "Été_100%!" / "鼓组"
+        child = root / "Kit" / "hit.wav"
+        paths = [child, root / "renamed.wav", *(r / "other.wav" for r in roots[1:])]
+        db.conn.executemany("INSERT INTO files(path,name,is_missing) VALUES(?,?,?)",
+                            [(str(p), p.name, int(i == 1)) for i, p in enumerate(paths)])
+        for interactive in (False, True):
+            rows = list(db.iter_search("", str(root), interactive=interactive))
+            assert [r["path"] for r in rows] == [str(child)]
+            if os.name == "nt":
+                assert len(list(db.iter_search("", str(root).lower(), interactive=interactive))) == 1
+        assert sum(db.get_dir_counts().values()) == 18
+        assert db.total_count() == 19  # Missing records remain available for recovery.
+        assert db.live_count() == 18
+        scoped = db.scan_states([str(p) for p in roots[:17]])
+        assert len(scoped) == 18
+        assert not any(row["path"] == str(paths[-1]) for row in scoped.values())
+        assert not db.scan_states(roots, cancelled=lambda: True)
+
+
+def test_rescan_and_remove_use_same_folder_scope_as_search(tmp_path: Path) -> None:
+    root = tmp_path / "ÉTÉ_中文%!"
+    root.mkdir()
+    db = AudioDatabase(str(tmp_path / "library.db"))
+    with closing(db.conn):
+        db.add_scan_root(str(root))
+        db.add_scan_root(str(root / "Kit"))
+        db.add_scan_root(str(tmp_path / "Other"))
+        db.conn.executemany("INSERT INTO files(name,path,last_seen_scan) VALUES(?,?,?)", [
+            ("lost.wav", str(root / "lost.wav"), "before"),
+            ("kept.wav", str(root / "Kit" / "kept.wav"), "now"),
+            ("unrelated.wav", str(tmp_path / "ÉTÉX中文x!" / "unrelated.wav"), "before"),
+        ])
+        other = str(root).lower() if os.name == "nt" else str(root)
+        assert len(list(db.iter_search("", other))) == db.folder_file_count(other) == 2
+        assert db.finish_scan([other], "now") == 1
+        assert [r["name"] for r in db.iter_search("", other)] == ["kept.wav"]
+        assert db.folder_file_count(other) == 2
+        db.remove_scan_root(other)
+        assert db.total_count() == 1 and db.live_count() == 1
+        assert [r[0] for r in db.conn.execute("SELECT path FROM scan_roots")] == [str(tmp_path / "Other")]
+
+
 def test_directory_counts_match_platform_dirname_for_legacy_paths(tmp_path: Path) -> None:
     from collections import Counter
 
@@ -336,7 +382,8 @@ def test_directory_counts_match_platform_dirname_for_legacy_paths(tmp_path: Path
     db = AudioDatabase(str(tmp_path / "directories.db"))
     with closing(db.conn):
         db.conn.executemany("INSERT INTO files(path,is_missing) VALUES(?,?)", [(p, i % 2) for i, p in enumerate(paths)])
-        assert db.get_dir_counts() == Counter(map(os.path.dirname, paths))
+        assert db.get_dir_counts(include_missing=True) == Counter(map(os.path.dirname, paths))
+        assert db.get_dir_counts() == Counter(map(os.path.dirname, paths[::2]))
         assert isinstance(db.conn.execute("SELECT 1").fetchone(), sqlite3.Row)
 
 

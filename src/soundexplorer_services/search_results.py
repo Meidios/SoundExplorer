@@ -37,7 +37,8 @@ class FolderIndex:
         direct = Counter()
         loose = []
         outside = set()
-        for directory, count in counts.items():
+        # Keep confirmed scan roots visible even if the scan found no audio.
+        for directory, count in ({path: 0 for path in imports.values()} | dict(counts)).items():
             if cancel is not None and cancel.is_set():
                 return None
             directory = os.path.normpath(directory)
