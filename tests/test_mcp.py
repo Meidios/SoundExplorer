@@ -101,6 +101,236 @@ def test_multi_library_sort_filters_and_read_only(control, tmp_path):
         call("search_sounds")
 
 
+def test_segment_page_keeps_source_and_frame_ranges_separate(control):
+    call, session, ctx = control
+    ref = call("search_sounds")["results"][0]["asset_id"]
+    page = call("find_similar_segments", reference_asset_id=ref, start_frame=0, end_frame=96000, limit=8)
+    hits = page["results"]
+    assert len(hits) == 8 and all("path" not in hit for hit in hits)
+    sources, markers = call("show_results", search_id=page["search_id"])
+    assert [a.id for a in sources] == [s["asset_id"] for s in hits]
+    assert all(a.row["duration"] == 2 and "segment_id" not in a.row for a in sources)
+    assert [(c.start_frame, c.end_frame) for c in markers] == [(s["start_frame"], s["end_frame"]) for s in hits]
+    chosen = call("select_results", search_id=page["search_id"])
+    assert [a.id for a in chosen] == list(dict.fromkeys(a.id for a in sources))
+    hit = hits[0]
+    inspected = call("inspect_sounds", asset_ids=[hit["asset_id"]])["results"][0]
+    assert hit["duration_sec"] < inspected["duration_sec"] == 2
+    _, clips = call("select_segment", segment_id=hit["segment_id"])
+    assert call("select_clip", clip_id=clips[0].clip_id)[1] == clips
+    ctx["libraries"] = {}
+    with pytest.raises(RequestError, match="unavailable"):
+        call("show_results", search_id=page["search_id"])
+
+
+def test_repeated_pages_reuse_unchanged_assets_not_replacements(control):
+    call, session, ctx = control
+    original = call("search_sounds")["results"]
+    for _ in range(260):
+        assert call("search_sounds")["results"] == original
+    assert len(session.pages) == 256 and len(session.assets) == 5
+    with closing(sqlite3.connect(ctx["libraries"]["demo"])) as conn:
+        conn.execute("UPDATE files SET mtime_ns=mtime_ns+1")
+        conn.commit()
+    assert call("search_sounds")["results"][0]["asset_id"] != original[0]["asset_id"]
+
+
+def test_segment_roundtrip_over_stdio(desktop):
+    async def workflow():
+        async with connection() as (client, run):
+            ref = (await run("search_sounds"))["results"][0]["asset_id"]
+            page = await run("find_similar_segments", reference_asset_id=ref, start_frame=0, end_frame=96000)
+            hit = page["results"][0]
+            assert "path" not in hit and hit["asset_id"] == ref
+            shown = await run("show_results", search_id=page["search_id"])
+            assert shown == {"shown": 2, "files": 1}
+            selected = await run("select_segment", segment_id=hit["segment_id"])
+            bounds = [hit["start_frame"], hit["end_frame"]]
+            assert selected["selection"] == bounds
+            ctx = await run("get_context")
+            assert ctx["selection"] == bounds and ctx["asset"]["duration_sec"] == 2
+            assert ctx["clip"]["asset_id"] == ref
+            assert (await client.call_tool("preview_audio", {"clip_id": ctx["clip"]["clip_id"]})).isError
+            assert (await run("select_results", search_id=page["search_id"]))["selected"] == 1
+
+    desktop._settings.update(mcp_workspace=True, mcp_audio=False, mcp_playback=False)
+    run_client(desktop, workflow())
+
+
+def test_source_transfer_over_stdio(desktop, tmp_path, monkeypatch):
+    import hashlib
+
+    from soundexplorer_ui.automation_session import Client
+
+    second = tmp_path / "other"
+    second.mkdir()
+    sources = [tmp_path / "金属.wav", second / "金属.wav"]
+    seed(desktop.db, sources[1], 3)
+    decisions = iter((False, True))
+    approvals = []
+
+    def confirm(self, plan, folder):
+        approvals.append([self.session.assets[i["asset_id"]].path for i in plan["items"]])
+        return next(decisions)
+
+    monkeypatch.setattr(Client, "confirm_audio_transfer", confirm)
+    monkeypatch.setattr(Client, "choose_reference", lambda self: str(sources[1]))
+    desktop._settings.update(mcp_workspace=True, mcp_handoff=True, mcp_audio=False, mcp_playback=False)
+
+    async def workflow():
+        async with connection() as (client, run):
+            assert (await client.call_tool("register_reference_audio", {"path": str(sources[0])})).isError
+            ref = await run("register_reference_audio", start_frame=22080, end_frame=48000)
+            assert ref["sample_rate"] == 96000 and "path" not in ref
+            page = await run("find_similar_reference", reference_id=ref["reference_id"])
+            ids = [i["asset_id"] for i in page["results"]]
+            assert len(set(ids)) == 2
+            await run("show_results", search_id=page["search_id"])
+            await run("select_results", asset_ids=ids)
+            pick = await run("get_candidate_selection")
+            order = [i["asset_id"] for i in reversed(pick["items"])]
+            assert set(order) == set(ids)
+            clips = (await run("create_clips", clips=[
+                dict(asset_id=key, start_frame=22081+i, end_frame=48013+i, anchor_frame=24002)
+                for i, key in enumerate(order)
+            ]))["clips"]
+            args = dict(selection_id=pick["selection_id"], clip_ids=[c["clip_id"] for c in clips])
+            for accepted in (False, True):
+                plan = await run("prepare_audio_transfer", **args)
+                assert [i["asset_id"] for i in plan["items"]] == order
+                request = dict(transfer_id=plan["transfer_id"])
+                if not accepted:
+                    assert (await client.call_tool("commit_audio_transfer", request)).isError
+                    assert not list((tmp_path / "transfer").glob("**/*.wav"))
+                    continue
+                done = await run("commit_audio_transfer", **request)
+                assert (await client.call_tool("commit_audio_transfer", request)).isError
+                assert [i["asset_id"] for i in done["files"]] == order
+                assert len(done["files"]) == 2 and done["directory"] == plan["transfer_id"]
+                for i, item in enumerate(done["files"]):
+                    assert "path" not in item and item["anchor_frame"] == 24002 and item["frames"] == 25932
+                    path = tmp_path / "transfer" / done["directory"] / item["file_name"]
+                    assert hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"]
+                    data, rate = sf.read(path, dtype="int32")
+                    assert rate == 96000 and sf.info(path).subtype == "PCM_24"
+                    original = sf.read(approvals[-1][i], dtype="int32")[0]
+                    assert np.array_equal(data, original[22081+i:48013+i])
+            assert approvals[0] == approvals[1] and set(approvals[1]) == set(map(str, sources))
+            await run("select_results", asset_ids=order[:1])
+            assert (await client.call_tool("prepare_audio_transfer", args)).isError
+
+    run_client(desktop, workflow())
+
+
+def test_source_transfer_revocation_and_staleness(control):
+    call, session, ctx = control
+    ctx["public"] = dict(permissions=dict(handoff=False))
+    row = call("search_sounds")["results"][0]
+    key = row["asset_id"]
+    asset = session.assets[key]
+    ctx.update(selected=[(asset.database, asset.path)], wave_range=(22080, 48000))
+    pick = call("get_candidate_selection")
+    args = dict(selection_id=pick["selection_id"])
+    assert pick["items"][0]["start_frame"] == 22080
+    with pytest.raises(RequestError, match="disabled"):
+        call("prepare_audio_transfer", **args)
+    ctx["public"]["permissions"]["handoff"] = True
+    with pytest.raises(RequestError, match="exactly"):
+        call("prepare_audio_transfer", **args, asset_ids=[key, key])
+    clip = call("create_clips", clips=[dict(asset_id=key)])["clips"][0]
+    with pytest.raises(RequestError, match="exceeds"):
+        call("prepare_audio_transfer", **args, clip_ids=[clip["clip_id"]])
+    plan = call("prepare_audio_transfer", **args)
+    request = dict(transfer_id=plan["transfer_id"])
+    with pytest.raises(RequestError, match="approval"):
+        call("commit_audio_transfer", **request)
+    ctx["confirmed"] = True
+    request = dict(transfer_id=call("prepare_audio_transfer", **args)["transfer_id"])
+    ctx["wave_range"] = None
+    with pytest.raises(RequestError, match="changed"):
+        call("commit_audio_transfer", **request)
+    ctx["wave_range"] = (22080, 48000)
+    ctx["public"]["permissions"]["handoff"] = False
+    with pytest.raises(RequestError, match="disabled"):
+        call("commit_audio_transfer", **request)
+    ctx["public"]["permissions"]["handoff"] = True
+    Path(asset.path).write_bytes(b"changed")
+    with pytest.raises(RequestError, match="changed"):
+        call("commit_audio_transfer", **request)
+    assert not list(ctx["folder"].glob("**/*.wav"))
+
+
+@pytest.mark.parametrize("subtype", ["PCM_U8", "PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"])
+def test_transfer_keeps_source_samples(tmp_path, subtype):
+    from soundexplorer_services.sample_exchange import _copy_verified
+
+    src = tmp_path / "in.wav"
+    dst = tmp_path / "out.wav"
+    values = np.random.default_rng(41).uniform(-1, 1, (9135, 2))
+    sf.write(src, values, 44100, subtype=subtype)
+    s = Session()
+    s.libraries = {"A": "A"}
+    asset = s.register("A", dict(path=str(src)))
+    item = dict(asset_id=asset.id, subtype=subtype, total_frames=len(values), start_frame=103, end_frame=9037,
+                channels=2, sample_rate=44100)
+    receipt = _copy_verified(s, item, dst)
+    assert receipt["frames"] == 8934 and sf.info(dst).subtype == subtype
+    assert np.array_equal(sf.read(src)[0][103:9037], sf.read(dst)[0])
+
+
+def test_transfer_session_scope_and_revision(control):
+    call, session, ctx = control
+    ctx["public"] = dict(permissions=dict(handoff=True))
+    key = call("search_sounds")["results"][0]["asset_id"]
+    asset = session.assets[key]
+    ctx.update(selected=[(asset.database, asset.path)], confirmed=True)
+    pick = call("get_candidate_selection")
+    args = dict(selection_id=pick["selection_id"])
+    with pytest.raises(RequestError, match="expired"):
+        Session().run("prepare_audio_transfer", TOOLS["prepare_audio_transfer"][0](**args), ctx)
+    clips = call("create_clips", clips=[dict(asset_id=key, start_frame=i, end_frame=i+12000)
+                                        for i in (22089, 119003)])["clips"]
+    ids = [c["clip_id"] for c in clips]
+    plan = call("prepare_audio_transfer", **args, clip_ids=ids)
+    assert [i["clip_id"] for i in plan["items"]] == ids
+    call("update_clip", clip_id=ids[1], revision=1, end_frame=140000)
+    with pytest.raises(RequestError, match="Clip changed"):
+        call("commit_audio_transfer", transfer_id=plan["transfer_id"])
+    assert not list(ctx["folder"].iterdir())
+    session.exchange.selection = (args["selection_id"], None, 0, [])
+    with pytest.raises(RequestError, match="expired"):
+        call("prepare_audio_transfer", **args)
+
+
+def test_search_modes_and_structured_filters(control):
+    call, _, _ = control
+    assert len(call("search_sounds", query="2秒以内的立体声金属撞击")["results"]) == 5
+    assert not call("search_sounds", query="金属撞击", match_mode="exact")["results"]
+    assert len(call("search_sounds", query="MeTa", match_mode="prefix")["results"]) == 5
+    assert not call("search_sounds", query="MeTa", match_mode="exact")["results"]
+    assert not call("search_sounds", query="2秒以内的立体声金属撞击", duration_max_sec=1)["results"]
+    assert not call("search_sounds", query="立体声金属撞击", channels=[1])["results"]
+    assert not call("search_sounds", query="金属撞击", exclude=["impact"])["results"]
+
+
+def test_similar_stats_do_not_depend_on_requested_sort(control):
+    call, _, ctx = control
+    with closing(sqlite3.connect(ctx["libraries"]["demo"])) as conn:
+        conn.executemany(
+            """INSERT INTO files(path,name,analysis_state,analysis_version,brightness,noisiness,
+               harmonicity,transient_density,spectral_rolloff,crest_factor)
+               VALUES(?,?,'ready',?,?,?,1,2,300,8)""",
+            [(f"simrank{i}.wav", f"simrank{i:04}.wav", ANALYSIS_VERSION,
+              i % 31 if i < 2100 else i % 7, i % 7 if i < 2100 else i % 31) for i in range(4200)],
+        )
+        conn.commit()
+    ref = call("search_sounds", query="impact")["results"][0]["asset_id"]
+    pages = [call("find_similar", asset_id=ref, query="simrank", match_mode="prefix", descending=desc)
+             for desc in (False, True)]
+    assert len(pages[0]["results"]) == 20
+    assert pages[0]["results"] == pages[1]["results"]
+
+
 def test_approved_library_and_event_workflow(control):
     call, session, ctx = control
     page = call("search_sounds", query="metal impact", channels=[2], cat_id="METLImpt", limit=2)
@@ -526,7 +756,9 @@ def desktop(tmp_path, monkeypatch):
     w = module.MainWindow()
     w.show()
     try:
-        assert w.automation is None
+        assert w.automation is not None and w.automation.server.isListening()
+        assert w._settings["mcp_enabled"] and w._settings["mcp_background"]
+        assert not w.automation.libraries()
         seed(w.db, tmp_path / "金属.wav")
         w._settings.update(mcp_enabled=True, mcp_libraries=[w._lib_name])
         monkeypatch.setattr(w.player, "_ensure_stream", lambda: True)

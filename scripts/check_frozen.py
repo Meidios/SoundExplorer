@@ -79,6 +79,8 @@ REQUIRED_MODULES = {
     "soundexplorer_services.update_install",
     "soundexplorer_core.clips",
     "soundexplorer_core.events",
+    "soundexplorer_services.background_search",
+    "soundexplorer_services.sample_exchange",
     "soundexplorer_services.automation",
     "soundexplorer_services.mcp_install",
     "tomlkit",

@@ -6,8 +6,9 @@ from pathlib import Path
 
 from soundexplorer_core.runtime import RuntimePaths
 from soundexplorer_core.safety import error_code, read_object, recovery_advice, write_object
+from soundexplorer_mcp import agent_switches
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 DEFAULT_FONT_FAMILY = "Inter"
 DEFAULT_FONT_SIZE = 14
 
@@ -47,12 +48,15 @@ def _default_config():
         "highlight_background": True,
         "match_target": -20.0,
         "include_lfe": False,
-        "mcp_enabled": False,
+        "mcp_enabled": True,
+        "mcp_background": True,
+        "mcp_matching": True,
         "mcp_libraries": [],
         "mcp_workspace": True,
         "mcp_collections": False,
         "mcp_playback": True,
         "mcp_audio": False,
+        "mcp_handoff": False,
         "mcp_reaper": False,
         "mcp_render": False,
         "db_dir": "",
@@ -139,18 +143,20 @@ class Preferences:
             self.config_error = ""
             if "show_glow_effect" in saved and "reduce_motion" not in saved:
                 saved["reduce_motion"] = not saved["show_glow_effect"]
+            saved["mcp_enabled"], saved["mcp_background"] = agent_switches(saved)
             # Upgrade only the old default pair. A later explicit selection of
             # Segoe UI at 13 px must survive the next launch.
             if saved.get("config_version", 1) in (1, 2):
                 if saved.get("font_family") == "Segoe UI" and saved.get("font_size") == 13:
                     saved.pop("font_family")
                     saved.pop("font_size")
+            if saved.get("config_version", 1) in (1, 2, 3):
                 saved["config_version"] = CONFIG_VERSION
             return _default_config() | saved
         except (OSError, ValueError, OverflowError, RecursionError) as error:
             logging.error("Cannot load settings (%s)", error_code(error))
             self.config_error = recovery_advice(error)
-            return _default_config()
+            return _default_config() | {"mcp_enabled": False, "mcp_background": False}
 
     def apply_release_appearance(self, settings, version):
         # Only the first GUI launch of this packaged release changes existing profiles.

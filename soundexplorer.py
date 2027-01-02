@@ -26,6 +26,10 @@ if __name__ == "__main__":
     from multiprocessing import freeze_support
 
     freeze_support()
+    if sys.argv[1:2] == ["--mcp-read-worker"]:
+        from soundexplorer_services.background_search import main as run_search_worker
+
+        sys.exit(run_search_worker(sys.argv[2]))
     if sys.argv[1:2] == ["--install-update"]:
         from soundexplorer_ui.update_progress import run_helper
 

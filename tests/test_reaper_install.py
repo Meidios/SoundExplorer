@@ -184,7 +184,7 @@ def test_settings_choose_install_disable_and_save(portable, monkeypatch, tmp_pat
     assert not startup.exists()
     QTest.mouseClick(next(b for b in buttons if b.text().startswith("Install bridge")), Qt.LeftButton)
     assert installer.BEGIN in startup.read_bytes()
-    assert not dialog.fields["mcp_enabled"]() and not dialog.fields["mcp_reaper"]()
+    assert dialog.fields["mcp_enabled"]() and not dialog.fields["mcp_reaper"]()
     QTest.mouseClick(next(b for b in buttons if b.text() == "Disable auto-start"), Qt.LeftButton)
     assert startup.read_bytes() == b""
     dialog.accept()

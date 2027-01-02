@@ -4658,10 +4658,10 @@ def test_bridge_save_access_and_test_only_applies_permissions(window, app_module
     dialog.show()
     assert not dialog.bridge_test.isEnabled()
     boxes = {b.text(): b for b in dialog.findChildren(QCheckBox)}
-    boxes["Enable agent connections"].click()
+    assert boxes["Enable agent connections"].isChecked()
     boxes["Connect to REAPER"].click()
     dialog.chkAuto.toggle()
-    assert "Save" in dialog.pending_note.text() and dialog.connection_note.text() == "Offline"
+    assert dialog.pending_note.text() == "Access changes pending." and dialog.connection_note.text() == "Offline"
     saved.assert_not_called()
     dialog.bridge_test.click()
     until(lambda: "Demo" in dialog.bridge_summary.text())
