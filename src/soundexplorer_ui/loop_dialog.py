@@ -103,8 +103,8 @@ class LoopDialog(QDialog):
         self.scope.setWordWrap(True)
         self.scope.setTextFormat(Qt.PlainText)
         layout.addWidget(self.scope)
-        self.only = QCheckBox(label("只分析路径或描述含 Loop、BPM 或「循环」的文件",
-                                    "Only paths or descriptions with Loop, BPM or 循环"))
+        self.only = QCheckBox(label("只分析文件名或元数据含 Loop、BPM 或「循环」的文件",
+                                    "Only filenames or metadata with Loop, BPM or 循环"))
         self.only.setChecked(True)
         self.only.setToolTip(label("取消勾选可分析当前范围全部素材，适合文件名没有 Loop 标记的采样。",
                                    "Uncheck to include all files in scope, including unnamed loops."))

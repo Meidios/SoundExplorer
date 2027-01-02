@@ -81,7 +81,9 @@ def test_shutdown_during_analysis_persists(app_module, tmp_path, monkeypatch):  
         assert d.saved["state"] == "paused" and d.saved["done"] == 1
         d.start.click()
         until(lambda: d.job is None)
-        assert d.saved["reused"] == 1 and d.saved["done"] == 8
+        # The one-shot in My Loops does not match the default filename/metadata filter.
+        assert d.only.isChecked()
+        assert d.saved["reused"] == 1 and d.saved["done"] == 7
     finally:
         second.close()
         until(lambda: second._closed)

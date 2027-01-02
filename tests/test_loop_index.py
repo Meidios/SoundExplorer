@@ -34,7 +34,7 @@ def run(db, cfg, folder="", only=False, stop=None):
 
 def test_pause_reopen_skip_modified_and_removed(window, tmp_path, monkeypatch):  # noqa: F811
     db = window.db
-    data = populate(db, tmp_path / "media")
+    data = populate(db, tmp_path / "Loop collection")
     original = li._extract
     stop = Event()
     cfg = dict(region_auto=False, region_threshold_db=-55)
@@ -47,7 +47,7 @@ def test_pause_reopen_skip_modified_and_removed(window, tmp_path, monkeypatch): 
         return original(*args)
 
     monkeypatch.setattr(li, "_extract", interrupt)
-    state = run(db.path, cfg, tmp_path / "media", True, stop)
+    state = run(db.path, cfg, tmp_path / "Loop collection", True, stop)
     assert state["state"] == "paused" and state["done"] == 1 and state["slices"] == 3
     assert li.status(db.path, cfg) == state
     monkeypatch.setattr(li, "_extract", original)

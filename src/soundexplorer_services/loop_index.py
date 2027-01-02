@@ -162,7 +162,9 @@ def analyze(database, cfg, folder, loops_only, stop, paused, report):
                     file = row[0]
                     if prefix and not os.path.normcase(file).startswith(prefix):
                         continue
-                    if loops_only and not (LOOP.search(file) or any(LOOP.search(s or "") for s in row[3:])):
+                    # A library may keep one-shots under a parent named "Loops".
+                    if loops_only and not (LOOP.search(os.path.basename(file)) or
+                                           any(LOOP.search(s or "") for s in row[3:])):
                         continue
                     pending.append(row[:3])
             state["total"] = len(pending)
