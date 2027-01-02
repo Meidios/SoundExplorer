@@ -291,6 +291,14 @@ def build_workspace(window):
     summary.addWidget(window.spdSld)
     summary.addWidget(window.spdLabel)
     build_speed(window, summary)
+    window.bFullFile = describe(
+        QPushButton(icon("audio_file"), tr("Full file")), tr("Use the whole recording, including gaps between takes")
+    )
+    window.bFullFile.setObjectName("takeMode")
+    window.bFullFile.setCheckable(True)
+    window.bFullFile.setIconSize(QSize(16, 16))
+    window.bFullFile.setFixedHeight(28)
+    summary.addWidget(window.bFullFile)
     window.bTake = describe(
         QPushButton(icon("take", signal_checked=True), tr("Take")), tr("Take mode · Select a detected sound · Left / Right to audition")
     )
@@ -364,7 +372,9 @@ def build_workspace(window):
     window.wav = Waveform()
     window.bZoomRange.clicked.connect(window.wav.fit_selection)
     window.bFitAll.clicked.connect(window.wav.fit_all)
-    window.bClearRange.clicked.connect(window.wav.clear_selection)
+    window.bClearRange.clicked.connect(
+        lambda: window.takes.full_file() if window.takes.automatic else window.wav.clear_selection()
+    )
     window.wav.viewChanged.connect(window._sync_wave_tools)
     window._sync_wave_tools()
     window.zoomSld = ZoomSlider()
@@ -519,6 +529,7 @@ def build_workspace(window):
         window.pitchLabel,
         window.bSteps,
         window.bResetTransport,
+        window.bFullFile,
         window.bTake,
         window.bTakeMenu,
         window.bLoopMaker,

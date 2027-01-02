@@ -208,6 +208,8 @@ class AudioSettingsWidget(QWidget):
             stream_format = QLabel(tr("{0:g} Hz  ·  {1} ch", status['rate'], status['channels']))
             form.addRow(tr("Stream format"), theme.audio_readout(stream_format))
             form.addRow(tr("Requested buffer"), QLabel(tr("{0} frames", status["requested"])))
+            form.addRow(tr("Buffer stalls / driver underflows"),
+                        QLabel(f"{status.get('starvations', 0)} / {status.get('underflows', 0)}"))
             latency = status["latency"]
             form.addRow(
                 tr("Driver latency"),

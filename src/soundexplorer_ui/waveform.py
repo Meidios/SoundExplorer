@@ -50,6 +50,7 @@ class Waveform(QWidget):
         self._transfer = None
         self.drag_take = None
         self.candidates = ()
+        self.whole_file = False
         self._reader = DetailReader(self)
         self._reader.ready.connect(self._detail_ready)
         self._reader.failed.connect(self._detail_failed)
@@ -173,7 +174,7 @@ class Waveform(QWidget):
 
     @property
     def auto_regions(self):
-        return self._auto_regions
+        return () if self.whole_file else self._auto_regions
 
     @property
     def channel_count(self):
@@ -395,6 +396,8 @@ class Waveform(QWidget):
             left, right = (view.pixel(frame, width) for frame in view.selection)
             if left <= point.x() < max(left + 1, right):
                 return view.selection
+        if self.whole_file:
+            return None if view.selection else (0, view.frames)
         hit = view.start + point.x() * view.span / width
         for i, (a, b) in enumerate(self._auto_regions):
             start, end = round(a * view.frames), round(b * view.frames)
@@ -432,7 +435,7 @@ class Waveform(QWidget):
             self._hint(edge=self._mode if self._mode in ("left", "right") else None)
 
     def _click(self):
-        if self.take_ranges and not self._force_select:
+        if self.take_ranges and not self.whole_file and not self._force_select:
             for i, (a, b) in enumerate(self._auto_regions):
                 if round(a * self.timeline.frames) <= self._anchor < round(b * self.timeline.frames):
                     self.takeClicked.emit(i)
@@ -440,7 +443,7 @@ class Waveform(QWidget):
         if self._previous:
             self.clear_selection()
             return
-        if not self._force_select:
+        if not self._force_select and not self.whole_file:
             for start, end in self.candidates:
                 if start <= self._anchor < end:
                     self.select_frames(start, end)

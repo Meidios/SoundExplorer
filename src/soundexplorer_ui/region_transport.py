@@ -17,7 +17,7 @@ class RegionTransport:
         self.index = 0
         self.takes = None
         self.active = False
-        self._region_gap_pending = False
+        self.tracking_selection = False
         self._left_arrow_time = 0
         self._region_timer = QTimer(waveform)
         self._region_timer.setInterval(30)
@@ -25,10 +25,17 @@ class RegionTransport:
 
     def cancel(self):
         self.active = False
-        self._region_gap_pending = False
         self._region_timer.stop()
+        self.player.set_sequence()
 
     def follow(self):
+        if self.takes and self.takes.automatic:
+            ranges = tuple((a, b) for a, b, _ in self.takes.bounds)
+        else:
+            frames = self.player.frames
+            ranges = tuple((round(a * frames), round(b * frames)) for a, b in self.wav.auto_regions)
+        if self.index < len(ranges):
+            self.player.set_sequence(ranges, self.index)
         self.active = True
         self._region_timer.start()
 
@@ -48,7 +55,6 @@ class RegionTransport:
 
     def _play_region_at(self, idx):
         self._region_timer.stop()
-        self._region_gap_pending = False
         if not self.active:
             return
         regions = self.wav.auto_regions
@@ -63,6 +69,7 @@ class RegionTransport:
         fs = round(s * self.player.frames)
         fe = round(e * self.player.frames)
         self.player.set_range(fs, fe)
+        self.follow()
         if self.player.play(fs) is False:
             self.cancel()
             self.wav.set_playing(False)
@@ -70,42 +77,37 @@ class RegionTransport:
             return
         self.bPlay.set_command("pause", tr("Pause"), tr("Pause playback"))
         self.wav.set_playing(True)
-        self._region_timer.start()
+
+    def sync_position(self):
+        # The audio cursor owns transitions. Painting a new selection must
+        # never flush audio or start another play request.
+        index = self.player.sequence_index
+        if not self.active or index is None or index == self.index:
+            return
+        self.index = index
+        if self.takes and self.takes.automatic:
+            self.tracking_selection = True
+            try:
+                self.takes.select(index, play=False)
+            finally:
+                self.tracking_selection = False
 
     def _check_region_advance(self):
         if not self.active:
-            self._region_timer.stop()
             return
+        self.sync_position()
         if self.player.playing:
             return
-        self._region_timer.stop()
-        self._region_gap_pending = True
-        QTimer.singleShot(0, self._advance_region_after_gap)
-
-    def _advance_region_after_gap(self):
-        if not self._region_gap_pending or not self.active:
-            return
-        self._region_gap_pending = False
-        next_idx = self.index + 1
-        if self.takes and self.takes.automatic:
-            self.cancel()
-            if next_idx < len(self.takes.bounds):
-                self.takes.select(next_idx)
-            else:
-                self.bPlay.set_command("play", tr("Play"), tr("Play (Space)"))
-                self.wav.set_playing(False)
-            return
-        if next_idx < len(self.wav.auto_regions):
-            self._play_region_at(next_idx)
-        else:
-            self.cancel()
+        self.cancel()
+        if not (self.takes and self.takes.automatic):
             self.player.clear_range()
-            self.bPlay.set_command("play", tr("Play"), tr("Play (Space)"))
-            self.wav.set_playing(False)
+        self.bPlay.set_command("play", tr("Play"), tr("Play (Space)"))
+        self.wav.set_playing(False)
 
     def next(self):
         if self.inp.hasFocus() or not self.wav.isEnabled():
             return
+        self.sync_position()
         if self.takes and self.takes.enabled:
             self.takes.step(1)
             return
@@ -114,13 +116,13 @@ class RegionTransport:
             return
         next_idx = self.index + 1
         if next_idx < len(regions):
-            self._region_gap_pending = False
             self.active = True
             self._play_region_at(next_idx)
 
     def previous(self):
         if self.inp.hasFocus() or not self.wav.isEnabled():
             return
+        self.sync_position()
         if self.takes and self.takes.enabled:
             self.takes.step(-1)
             return
@@ -131,12 +133,10 @@ class RegionTransport:
         if (now - self._left_arrow_time) < 0.4:
             prev_idx = self.index - 1
             if prev_idx >= 0:
-                self._region_gap_pending = False
                 self.active = True
                 self._play_region_at(prev_idx)
             self._left_arrow_time = 0
         else:
             self._left_arrow_time = now
-            self._region_gap_pending = False
             self.active = True
             self._play_region_at(self.index)

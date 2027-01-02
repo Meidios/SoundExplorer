@@ -25,6 +25,7 @@ class TakeBrowser:
         self.pending_timer.timeout.connect(self.play_pending)
         self._old_loop = w.bLoop.isChecked()
         self.reset()
+        w.bFullFile.clicked.connect(self.full_file)
         w.bTake.toggled.connect(self.toggle)
         w.bTakeMenu.clicked.connect(self.menu)
         w.bLoopMaker.clicked.connect(self.open_loop)
@@ -91,6 +92,7 @@ class TakeBrowser:
         self.w.wav.current_take_index = current - 1
         compact = self.w.transport.width() < 540
         text = title.removeprefix(tr("Take ")) if compact and n else title
+        self.w.bFullFile.setChecked(self.w.wav.whole_file and not self.w.wav.timeline.selection)
         self.w.bTake.setText(text)
         self.w.bTake.setAccessibleName(title)
         suffix = tr(" · Matching takes") if self.filter else ""
@@ -113,9 +115,32 @@ class TakeBrowser:
         elif enabled:
             self.rebuild()
 
+    def full_file(self):
+        """Switch the transport and the drag range without changing detection or edits."""
+        w = self.w
+        if not w.player.ok or not w.wav.isEnabled() or w._preview.pending:
+            self.refresh_label()
+            return
+        playing = w.player.playing
+        self.pending_timer.stop()
+        self.waiting = self.random_pending = self.previewing_file = False
+        w._stop()
+        self._old_loop = w.bLoop.isChecked()
+        w.wav.whole_file = True
+        w.bTake.setChecked(False)
+        w._audition.end_clip_edit()
+        w.wav.clear_selection()
+        w.wav.fit_all()
+        w.player.seek_frame(0)
+        w._on_tick(0)
+        self.refresh_label()
+        if playing:
+            w._play_from(0)
+
     def toggle(self, enabled):
         w = self.w
         if enabled:
+            w.wav.whole_file = False
             self._old_loop = w.bLoop.isChecked()
         else:
             self.clear_notice()
@@ -421,12 +446,17 @@ class TakeBrowser:
     def menu(self):
         w = self.w
         menu = QMenu(w.bTakeMenu)
+        whole = menu.addAction(menu_icon("audio_file"), tr("Full file"))
+        whole.setEnabled(w.player.ok and w.wav.isEnabled())
+        whole.setCheckable(True)
+        whole.setChecked(w.bFullFile.isChecked())
+        menu.addSeparator()
         current = "loop" if w.bLoop.isChecked() else "continuous" if self.continuous else "once"
         for title, key in ((tr("Play one take"), "once"), (tr("Loop current take"), "loop"),
                            (tr("Play takes in sequence"), "continuous")):
             action = menu.addAction(title, lambda checked=False, mode=key: self.playback(mode))
             action.setCheckable(True)
-            action.setChecked(key == current)
+            action.setChecked(key == current and not w.wav.whole_file)
         menu.addSeparator()
         manual = menu.addAction(tr("Set sync frame…"))
         manual.setEnabled(bool(w.wav.isEnabled() and w.wav.timeline.selection))
@@ -435,7 +465,9 @@ class TakeBrowser:
         settings = menu.addAction(tr("Region settings…"))
         chosen = menu.exec(w.bTakeMenu.mapToGlobal(QPoint(0, w.bTakeMenu.height())))
         menu.deleteLater()
-        if chosen == maker:
+        if chosen == whole:
+            self.full_file()
+        elif chosen == maker:
             self.open_loop()
         elif chosen == settings:
             w._open_settings(page="Region")

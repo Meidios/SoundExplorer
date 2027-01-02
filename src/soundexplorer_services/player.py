@@ -27,12 +27,64 @@ except ImportError:
 
 
 class _OutputCallback:
-    """Keep the PortAudio stream running when an idle output changes hands."""
-    def __init__(self, player):
+    """The envelope belongs to the physical stream, even across player handoffs."""
+
+    def __init__(self, player, rate, channels):
         self.player = player
+        self._owner = None
+        self._generation = -1
+        self._audible = False
+        self._gain = 1.
+        self._last = np.zeros(channels, np.float32)
+        self._from = np.zeros_like(self._last)
+        # Only smooth a discontinuity. A quiet start and ordinary contiguous
+        # samples, including adjacent takes, pass untouched.
+        phase = np.linspace(0., np.pi, max(8, round(rate * .0008)), dtype=np.float32)
+        self._rise = ((1 - np.cos(phase)) * .5)[:, None]
+        self._fall = 1 - self._rise
+        self._scratch = np.empty((len(phase), channels), np.float32)
+        self._offset = len(phase)
+        self.underflows = 0
 
     def __call__(self, out, frames, time_info, status):
-        self.player._callback(out, frames, time_info, status)
+        player = self.player
+        generation, written, left, gain = player._callback(out, frames, time_info, status)
+        if not frames:
+            return
+        underrun = getattr(status, "output_underflow", False)
+        if underrun:
+            self.underflows += 1
+            self._last.fill(0)
+        audible = written > 0
+        if (underrun or self._audible != audible or
+                (audible and (self._owner is not player or self._generation != generation
+                              or abs(self._gain - gain) > .05))):
+            self._from[:] = self._last
+            self._offset = 0 if np.max(np.abs(out[0] - self._last)) > .002 else len(self._rise)
+        self._audible = audible
+        self._owner = player
+        self._generation = generation
+        self._gain = gain
+        # A pause, stop or disk stall releases the last device value. A new
+        # generation can arrive before that release has finished.
+        n = min(frames, len(self._rise) - self._offset)
+        if n:
+            part = slice(self._offset, self._offset + n)
+            np.multiply(self._from, self._fall[part], out=self._scratch[:n])
+            out[:n] *= self._rise[part]
+            out[:n] += self._scratch[:n]
+            self._offset += n
+        # Taper only the very end of the complete stream. Using the true
+        # remaining count also covers EOF one frame into the next block.
+        if written and 0 <= left < len(self._fall):
+            n = min(written, len(self._fall) - left)
+            start = len(self._fall) - left - n
+            out[written - n:written] *= self._fall[start:start + n]
+            if not left:
+                out[written:] = 0
+                self._offset = len(self._rise)
+                self._audible = False
+        self._last[:] = out[-1]
 
 
 class Player(QObject):
@@ -76,6 +128,12 @@ class Player(QObject):
         self.live_controls = False
         self.monitor = deque(maxlen=32)
         self._ring = deque()
+        self._priming = False
+        self._starvations = 0
+        self._rebuffer = False
+        self._sequence = ()
+        self._sequence_index = 0
+        self._transitions = deque()  # Prepared range changes, consumed at the audio cursor.
         self._ring_frames = 0
         self._ring_offset = 0
         self._generation = 0
@@ -192,7 +250,8 @@ class Player(QObject):
             latency = float(stream.latency)
         except (AttributeError, RuntimeError, TypeError, ValueError, sd.PortAudioError):
             latency = None
-        return dict(device=device, rate=rate, channels=channels, requested=requested, latency=latency)
+        return dict(device=device, rate=rate, channels=channels, requested=requested, latency=latency,
+                    starvations=self._starvations, underflows=getattr(self._output_callback, "underflows", 0))
 
     def configure_output(self, device, blocksize):
         blocksize = max(32, min(8192, blocksize))
@@ -216,10 +275,28 @@ class Player(QObject):
     def set_blocksize(self, n):
         self.configure_output(self._device, n)
 
+    @property
+    def sequence_index(self):
+        """The audible region, independent of how far the feeder has read ahead."""
+        return self._sequence_index if self._sequence else None
+
+    def set_sequence(self, ranges=(), index=0):
+        """Queue the rest of this file's regions in playback order, using source frames."""
+        with self._condition:
+            if ranges and (self._program or ranges[index] != (self._rng_s, self._rng_e)):
+                return
+            if not ranges and not self._sequence:
+                return
+            self._sequence = ranges
+            self._sequence_index = index
+            if self._playing:
+                self._restart_at(self._frame)
+
     def set_range(self, s, e):
         with self._condition:
             if (s, e) == (self._rng_s, self._rng_e):
                 return
+            self._sequence = ()
             self._rng_s, self._rng_e = s, e
             self._program = None
             # Buffered audio belongs to the previous boundaries.
@@ -232,6 +309,7 @@ class Player(QObject):
         """Attach a loop to this range only. All virtual reads happen on the feeder."""
         with self._condition:
             self._data = None
+            self._sequence = ()
             self._program = program
             self._restart_at(program.origin)
 
@@ -243,6 +321,7 @@ class Player(QObject):
             self._reader_factory = None
             self._data = None
             self._program = None
+            self._sequence = ()
             self._frame = self._total = 0
             self._rng_s = self._rng_e = 0
 
@@ -269,6 +348,7 @@ class Player(QObject):
                 self._path = os.path.normpath(fp)
                 self._reader_factory = reader_factory
                 self._data = head
+                self._sequence = ()
                 self._program = None
                 self._sr = int(info.samplerate)
                 self._ch = int(info.channels)
@@ -338,6 +418,9 @@ class Player(QObject):
         self._fraction = 0.0
         self.monitor.clear()
         self._ring.clear()
+        self._transitions.clear()
+        self._priming = True
+        self._rebuffer = False
         self._ring_frames = 0
         self._ring_offset = 0
 
@@ -403,7 +486,7 @@ class Player(QObject):
         rates = list(dict.fromkeys((output_sr, 48000, 44100)))
         for rate in rates:
             try:
-                self._output_callback = _OutputCallback(self)
+                self._output_callback = _OutputCallback(self, rate, output_ch)
                 self._stream = sd.OutputStream(samplerate=rate, callback=self._output_callback, **kwargs)
                 self._stream.start()
             except Exception as error:
@@ -424,14 +507,36 @@ class Player(QObject):
         out[:] = 0
         completed = False
         with self._condition:
+            generation = self._generation
+            gain = self._vol * self.clip_gain
             if not self._playing:
-                return
+                return generation, 0, -1, gain
+            eof = self._eof_generation == generation
+            if not eof:
+                # Cached heads and resampler output may be shorter than a
+                # block even without takes. Hold partial data across stalls.
+                block = min(frames, self._blocksize)
+                # Start as soon as one complete device block is ready. After
+                # a real stall, build a reserve before resuming to avoid chatter.
+                needed = block
+                if self._rebuffer:
+                    reserve = min(3 * self._blocksize, int(self._output_sr * .04))
+                    needed = min(self._buffer_target(), max(block, reserve))
+                if self._ring_frames < needed:
+                    if not self._priming:
+                        self._starvations += 1
+                        self._rebuffer = True
+                    self._priming = True
+                    self._condition.notify()
+                    return generation, 0, -1, gain
+            self._priming = self._rebuffer = False
             written = 0
             while written < frames and self._ring:
                 chunk = self._ring[0]
                 available = len(chunk) - self._ring_offset
                 take = min(frames - written, available)
-                out[written : written + take] = chunk[self._ring_offset : self._ring_offset + take] * (self._vol * self.clip_gain)
+                np.multiply(chunk[self._ring_offset : self._ring_offset + take], gain,
+                            out=out[written : written + take])
                 written += take
                 self._ring_offset += take
                 self._ring_frames -= take
@@ -439,7 +544,16 @@ class Player(QObject):
                 advance += self._fraction
                 self._fraction = advance - int(advance)
                 lower, end = self._limits
-                self._frame += -int(advance) if self.options.reverse else int(advance)
+                reverse = self.options.reverse
+                self._frame += -int(advance) if reverse else int(advance)
+                # A callback can span multiple takes. Carry the overshoot into the
+                # next source range, including when a join lands exactly on a block.
+                while self._transitions and (self._frame < lower if reverse else self._frame >= end):
+                    extra = lower - 1 - self._frame if reverse else self._frame - end
+                    self._sequence_index, lower, end = self._transitions.popleft()
+                    self._rng_s, self._rng_e = self._sequence[self._sequence_index]
+                    self._limits = lower, end
+                    self._frame = end - 1 - extra if reverse else lower + extra
                 if self._loop and end > lower:
                     self._frame = lower + (self._frame - lower) % (end - lower)
                 else:
@@ -451,12 +565,14 @@ class Player(QObject):
                 self.monitor.append(out[:written, :2].copy())
             if self._ring_frames < self._buffer_target():
                 self._condition.notify_all()
-            if written < frames and self._eof_generation == self._generation:
+            left = self._ring_frames if eof else -1
+            if written < frames and eof:
                 self._playing = False
                 completed = True
         if completed:
             self.playbackStateChanged.emit(False)
             self.stopped.emit()
+        return generation, written, left, gain
 
     def _convert_channels(self, data):
         if self.options != Monitor() or data.shape[1] > self._output_ch:
@@ -472,8 +588,8 @@ class Player(QObject):
 
     def _buffer_target(self):
         if not self.live_controls and not self.processing.active(self._ch):
-            return int(self._output_sr * 0.5)
-        return max(2 * self._blocksize, int(self._output_sr * 0.045))
+            return max(2 * self._blocksize, int(self._output_sr * 0.5))
+        return max(3 * self._blocksize, int(self._output_sr * 0.075))
 
     def take_monitor(self):
         with self._condition:
@@ -515,6 +631,9 @@ class Player(QObject):
                 levels = self.levels
                 lower, upper = self._rng_s, self._rng_e or self._total
                 program = self._program
+                if generation != active_generation:
+                    # This is the feeder's cursor. The output can be several ranges behind.
+                    sequence, index = self._sequence, self._sequence_index
                 if program:
                     lower = program.origin
                     upper = lower + program.frames
@@ -541,7 +660,7 @@ class Player(QObject):
                         # can also request the very first sample before wrapping.
                         reset = start == lower and not exact_frame
                         start = end if reset or not lower <= start < end else start + 1
-                    if start >= end and not loop and not reverse:
+                    if start >= end and not loop and not reverse and index + 1 >= len(sequence):
                         with self._condition:
                             if generation == self._generation:
                                 self._eof_generation = generation
@@ -560,22 +679,26 @@ class Player(QObject):
                     if generation == self._generation:
                         self._mask = mask
 
-                    if options.skip and start == (end if reverse else lower):
-                        start = find_start(source, lower, end, options, cancelled)
-                        if reverse:
-                            end = start
-                        else:
-                            loop_start = start
-                    if options.length:
-                        length = max(1, round(options.length * source_sr))
-                        if reverse:
-                            loop_start = max(lower, start - length)
-                        else:
-                            end = min(end, start + length)
-                            loop_start = start
-                    gain = match_gain(
-                        source, loop_start, end, options.target, *levels, cancelled, mask,
-                    ) if options.match else 1
+                    def prepare_range(lo, hi, pos):
+                        if options.skip and pos == (hi if reverse else lo):
+                            pos = find_start(source, lo, hi, options, cancelled)
+                            if reverse:
+                                hi = pos
+                            else:
+                                lo = pos
+                        if options.length:
+                            length = max(1, round(options.length * source_sr))
+                            if reverse:
+                                lo = max(lo, pos - length)
+                            else:
+                                hi = min(hi, pos + length)
+                                lo = pos
+                        level = match_gain(
+                            source, lo, hi, options.target, *levels, cancelled, mask,
+                        ) if options.match and hi > lo else 1
+                        return lo, hi, pos, level
+
+                    loop_start, end, start, gain = prepare_range(lower, upper, start)
                     with self._condition:
                         if cancelled():
                             continue
@@ -617,6 +740,21 @@ class Player(QObject):
                         # discards every short loop before the first output block.
                         cursor = end if reverse else loop_start
                         source.seek(cursor)
+                        continue
+                    if index + 1 < len(sequence):
+                        # Read ahead on the same stream. Adjacent regions need
+                        # neither a seek nor a resampler/processor reset.
+                        index += 1
+                        lo, hi = sequence[index]
+                        loop_start, end, pos, gain = prepare_range(lo, hi, hi if reverse else lo)
+                        if cancelled():
+                            continue
+                        if not reverse and (pos != cursor or options.skip or options.match):
+                            source.seek(pos)
+                        cursor = pos
+                        with self._condition:
+                            if not cancelled():
+                                self._transitions.append((index, loop_start, end))
                         continue
                     tail = (
                         resampler.resample_chunk(np.empty((0, self._output_ch), np.float32), last=True)

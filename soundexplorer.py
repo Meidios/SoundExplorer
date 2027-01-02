@@ -1177,6 +1177,7 @@ class MainWindow(WorkspaceWindow):
     def _sync_wave_tools(self):
         view = self.wav.timeline
         self.bLoopMaker.setEnabled(bool(view.frames and self.wav.isEnabled()))
+        self.bFullFile.setEnabled(bool(view.frames and self.wav.isEnabled()))
         self.bZoomRange.setEnabled(bool(view.selection))
         self.bClearRange.setEnabled(bool(view.selection))
         self.bFitAll.setEnabled(view.span < view.frames)
@@ -2448,6 +2449,8 @@ class MainWindow(WorkspaceWindow):
         menu.deleteLater()
 
     def _on_wave_sel(self, *_):
+        if self.regions.tracking_selection:
+            return
         self.regions.cancel()
         self.takes.selection_changed()
         selection = self.wav.timeline.selection
@@ -2495,6 +2498,7 @@ class MainWindow(WorkspaceWindow):
             return
         if self.player.playing:
             self.player.pause()
+            self.regions.sync_position()
             self.regions.cancel()
             self.bPlay.set_command("play", tr("Play"), tr("Play (Space)"))
             self.wav.set_playing(False)
@@ -2521,6 +2525,7 @@ class MainWindow(WorkspaceWindow):
     def _stop(self):
         self._preview.autoplay = False
         self.takes.waiting = self.takes.random_pending = False
+        self.regions.sync_position()
         self.regions.cancel()
         if not self.wav.timeline.selection:
             self.player.clear_range()
